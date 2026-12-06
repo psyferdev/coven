@@ -1,0 +1,25 @@
+[package]
+name = "pq-crypto"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Signature schemes
+ed25519-dalek = { version = "2", features = ["rand_core"] } # baseline only, NOT quantum-safe
+fn-dsa = "0.4.0"  # Falcon; FIPS 206 not final, keys may not survive the final standard
+fips204 = "0.5.0" # ML-DSA, pure Rust
+fips205 = "0.5.0" # SLH-DSA
+
+# Faster ML-DSA: formally verified, AVX2 picked at runtime.
+# Keep >= 0.0.9: earlier AVX2 code had RUSTSEC-2026-0126.
+libcrux-ml-dsa = { version = "0.0.12", features = ["simd256"] }
+
+# Verification engine
+blake3 = "1"  # cache fingerprints
+rayon = "1"    # parallel batch verification
+
+# Support
+rand_core = { version = "0.6", features = ["getrandom"] }
+thiserror = "2"
+zeroize = "1"

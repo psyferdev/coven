@@ -1,0 +1,26 @@
+[package]
+name = "coven-vm"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "Runs spells compiled to WebAssembly, with gas, inside the Coven state engine."
+
+[dependencies]
+coven-spells = { path = "../spells" }
+
+# Dev notes on the wasmi features (default-features is off on purpose):
+# - "validate" is NOT optional. Without it wasmi trusts that a module is
+#   already valid and skips the checks, so a hostile module could do things
+#   wasmi was never designed to survive. Keep it on.
+# - "deterministic" makes any NaN come out the same on every CPU. We switch
+#   floats off entirely (see `program.rs`), so this is belt and braces.
+# - "std" is for the standard library; the rest of wasmi's defaults (the text
+#   format, 64-bit memories) are things a chain has no use for.
+[dependencies.wasmi]
+version = "2"
+default-features = false
+features = ["std", "validate", "deterministic"]
+
+[dev-dependencies]
+# Lets tests write guest programs as readable text instead of raw bytes.
+wat = "1"

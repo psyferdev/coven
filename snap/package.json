@@ -1,0 +1,23 @@
+{
+  "name": "coven-snap",
+  "version": "0.1.0",
+  "description": "A MetaMask Snap that holds a Coven (post-quantum ML-DSA) key and signs Coven transfers.",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "build": "mm-snap build",
+    "serve": "mm-snap serve",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@metamask/snaps-sdk": "^13.1.0",
+    "@noble/hashes": "^2.4.0",
+    "@noble/post-quantum": "^0.7.1"
+  },
+  "devDependencies": {
+    "@metamask/snaps-cli": "^8.4.1",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}

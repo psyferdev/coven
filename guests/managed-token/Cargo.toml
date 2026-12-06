@@ -1,0 +1,34 @@
+# The ManagedToken spell compiled to WebAssembly, to run inside `coven-vm`.
+#
+# Dev notes:
+# - This is its OWN workspace (the empty [workspace] table below) on purpose.
+#   The main workspace builds for your computer; this crate builds for
+#   `wasm32-unknown-unknown`. Keeping them apart means `cargo test` at the
+#   top never tries to compile Wasm, and a missing Wasm target never breaks
+#   the rest of the project.
+# - To write your own spell for the VM, copy this folder: change the crate
+#   name and the one line in `src/lib.rs` that names your spell.
+# - Build it with:  cargo build --release --target wasm32-unknown-unknown
+#   (first time only: rustup target add wasm32-unknown-unknown)
+#   The result is target/wasm32-unknown-unknown/release/managed_token_guest.wasm
+[package]
+name = "managed-token-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+coven-spells = { path = "../../crates/spells" }
+
+[workspace]
+
+# Size matters on a chain: a smaller spell is cheaper to store and to load.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort" # a panic becomes a Wasm trap, which the VM reports as `Trap`
+strip = true

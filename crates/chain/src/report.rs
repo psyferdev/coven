@@ -1,0 +1,125 @@
+//! What happened in a slot, as plain data.
+//!
+//! Dev notes:
+//! - The chain never prints. It returns these reports, and whoever runs it
+//!   (the `coven gather` log, the front end, a test) decides how to show them.
+//!   That keeps logs readable without tangling formatting into consensus code.
+//! - Everything here is `Clone` and owns its data, so a report can be sent to
+//!   another thread or turned into JSON without borrowing from the chain.
+
+use crate::hash::Hash;
+use crate::ledger::Coin;
+use coven_spells::{Address, Event};
+
+/// One slot's story.
+#[derive(Debug, Clone)]
+pub struct SlotReport {
+    pub slot: u64,
+    /// How many validators could vote this slot.
+    pub validators: usize,
+    /// Accounts whose new vote key went live at this slot.
+    pub activated: Vec<Address>,
+    pub result: SlotResult,
+}
+
+#[derive(Debug, Clone)]
+pub enum SlotResult {
+    Finalized(Finalized),
+    /// No block became final. Nobody is rewarded; the chain moves on.
+    Skipped {
+        leader: Option<Address>,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Finalized {
+    pub block: Hash,
+    pub proposer: Address,
+    /// Validators whose vote counted.
+    pub voters: Vec<Address>,
+    /// Validators that were expected to vote and did not.
+    pub absent: Vec<Address>,
+    /// Votes that were sent but failed the checks.
+    pub bad_votes: usize,
+    /// Votes needed to finalize.
+    pub quorum: usize,
+    pub txs: Vec<TxReport>,
+    pub gas_used: u64,
+    /// Sabbat (smallest units) the transactions paid, shared among the
+    /// validators in `rewards`.
+    pub fees: u128,
+    pub rewards: Vec<Reward>,
+    /// Seat bonds returned in this slot (seats that just stopped voting).
+    pub released: Vec<Released>,
+}
+
+/// A seat bond given back.
+#[derive(Debug, Clone)]
+pub struct Released {
+    pub who: Address,
+    pub amount: u128,
+}
+
+#[derive(Debug, Clone)]
+pub struct Reward {
+    pub who: Address,
+    pub points: u64,
+    /// New Esbat.
+    pub amount: u128,
+    /// Sabbat (smallest units) from this slot's fees.
+    pub fees: u128,
+}
+
+#[derive(Debug, Clone)]
+pub struct TxReport {
+    pub sender: Option<Address>,
+    pub kind: TxKind,
+    pub outcome: TxOutcome,
+    /// Sabbat (smallest units) this transaction paid. `0` for a rejected one,
+    /// a rotation announcement, or a leave.
+    pub fee: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxKind {
+    Transfer {
+        coin: Coin,
+        to: Address,
+        amount: u128,
+    },
+    Call {
+        spell: Address,
+    },
+    Announce,
+    /// A request to give up a seat.
+    Leave,
+    /// A Wasm spell sent up to be put on the chain. `bytes` is its size.
+    Deploy {
+        bytes: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum TxOutcome {
+    /// A call ran and succeeded.
+    Ok { gas_used: u64, events: Vec<Event> },
+    /// A spell was deployed (its setup call ran and succeeded) and now lives
+    /// at `spell`.
+    Deployed {
+        spell: Address,
+        gas_used: u64,
+        events: Vec<Event>,
+    },
+    /// A transfer went through.
+    Moved,
+    /// A vote-key announcement was accepted. `joined` is `true` when it also
+    /// opened a seat (the bond is now locked).
+    Announced { first_slot: u64, joined: bool },
+    /// The sender's seat will stop voting at this slot (a new moon).
+    Leaving { leaves_at: u64 },
+    /// It ran and failed (no changes were kept). The transaction number was used.
+    Failed { reason: String, gas_used: u64 },
+    /// It was invalid (bad signature, wrong number). It did nothing at all.
+    Rejected { reason: String },
+}

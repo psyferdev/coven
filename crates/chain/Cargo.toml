@@ -1,0 +1,18 @@
+[package]
+name = "coven-chain"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "The Coven chain layer: addresses, spell registry, vote-key rotation, validators and utility rewards."
+
+[dependencies]
+coven-spells = { path = "../spells" }
+coven-vm = { path = "../vm" }
+pq-crypto = { path = "../crypto" }
+pq-votes = { path = "../votes" }
+sha3 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+# Lets a test write a tiny Wasm spell as readable text.
+wat = "1"

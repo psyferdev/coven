@@ -1,0 +1,93 @@
+<!doctype html>
+<!--
+  Coven's front end. One page, no framework, no build step, nothing fetched
+  from other sites. Served by `coven gather --serve` (see src/node/).
+
+  Reading map:
+    style.css      colours, type and layout (the palette is at the top)
+    app.js         starts everything: data, live updates, pages, the Send sheet
+    dom.js         tiny helpers for building elements
+    format.js      numbers, amounts, addresses
+    moon-icon.js   the little moon drawings used everywhere
+    circle.js      "The circle": validators around the table, live
+    validators.js  who is doing the work, and what they earn
+    accounts.js    wallets, balances, faucet
+    spells.js      the demo token: call it, ask it questions
+    keys.js        vote keys and when they run out
+    moon.js        the moon page, with the 3D moon (moon-gl.js)
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Coven</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/fonts/im-fell-english.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <div class="app">
+    <nav class="rail" aria-label="Pages">
+      <a class="brand" href="#/circle" aria-label="Coven, home">
+        <svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M21 5.5a11 11 0 1 0 0 21 9 9 0 1 1 0-21z" fill="currentColor"/></svg>
+        <span>Coven</span>
+      </a>
+      <ul id="nav"></ul>
+      <p class="rail-foot"><span id="link-dot" class="dot" aria-hidden="true"></span><span id="link-text">Connecting</span></p>
+    </nav>
+
+    <div class="stage">
+      <header class="top">
+        <div class="heading">
+          <h1 id="title"></h1>
+          <p id="lede" class="lede"></p>
+          <p id="network" class="network"></p>
+        </div>
+        <div class="controls" role="group" aria-label="Chain clock">
+          <button class="btn" id="play" type="button">Pause</button>
+          <button class="btn" id="step" type="button">Next slot</button>
+          <label class="pace">Speed
+            <select id="pace">
+              <option value="1000">Slow</option>
+              <option value="300">Steady</option>
+              <option value="80">Quick</option>
+            </select>
+          </label>
+          <button class="btn primary" id="open-send" type="button">Send</button>
+        </div>
+      </header>
+      <main id="main" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <dialog id="send" aria-labelledby="send-title">
+    <form method="dialog" id="send-form" autocomplete="off">
+      <h2 id="send-title">Send</h2>
+      <div class="seg" role="radiogroup" aria-label="What to send">
+        <label><input type="radio" name="asset" value="sabbat" checked><span id="asset-sabbat">Sabbat</span></label>
+        <label><input type="radio" name="asset" value="coin"><span id="asset-coin">Esbat</span></label>
+        <label><input type="radio" name="asset" value="token"><span id="asset-token">Tokens</span></label>
+      </div>
+      <div class="field"><label for="send-from">From</label><select id="send-from" required></select></div>
+      <div class="field"><label for="send-to">To</label>
+        <input id="send-to" list="send-names" required spellcheck="false" placeholder="a name, or 0x and 40 hex digits">
+        <datalist id="send-names"></datalist></div>
+      <div class="field"><label for="send-amount">Amount</label>
+        <input id="send-amount" required inputmode="decimal" spellcheck="false" placeholder="0"></div>
+      <p id="send-note" class="muted small"></p>
+      <p id="send-error" class="error small" role="alert" hidden></p>
+      <div class="actions">
+        <button class="btn" type="button" id="send-cancel">Cancel</button>
+        <button class="btn primary" type="submit" id="send-go">Send</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toasts" role="status" aria-live="polite"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

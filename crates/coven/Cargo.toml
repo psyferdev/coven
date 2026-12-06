@@ -1,0 +1,18 @@
+[package]
+# The package is `coven-cli` because the name `coven` is taken on crates.io.
+# The command you type is still `coven` (see [[bin]] below).
+name = "coven-cli"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "The `coven` command: short names for the long cargo commands."
+
+[[bin]]
+name = "coven"
+path = "src/main.rs"
+
+[dependencies]
+pq-votes = { path = "../votes" }
+coven-chain = { path = "../chain" }
+coven-spells = { path = "../spells" }
+rand_core = { version = "0.6", features = ["getrandom"] }

@@ -1,0 +1,266 @@
+// Starts the front end: gets the chain's state, keeps it fresh, shows the
+// page you are on, and owns the things every page shares (the clock buttons,
+// the Send sheet, little messages).
+//
+// Dev notes:
+// - **One source of truth:** `GET /api/state` returns everything. The node
+//   also streams "something changed" pings (`/api/events`); on each ping we
+//   fetch again. We never patch state by hand, so the page cannot disagree
+//   with the chain.
+// - Each page is a module with `mount(root, ctx)` (build the DOM once) and
+//   `update(state, ctx)` (refresh what changed). Forms are built once so
+//   typing is never interrupted by an update.
+
+import { h, fill, $ } from "./dom.js";
+import { group, tokens } from "./format.js";
+
+// ── Settings ───────────────────────────────────────────────────────────
+const PAGES = [
+  { id: "circle", label: "The circle", icon: "M12 3a9 9 0 100 18 9 9 0 000-18zm0 4a5 5 0 110 10 5 5 0 010-10z", load: () => import("./circle.js") },
+  { id: "validators", label: "Validators", icon: "M8 11a3 3 0 100-6 3 3 0 000 6zm8 0a3 3 0 100-6 3 3 0 000 6zM2 20c0-3 3-5 6-5s6 2 6 5M12 15c1-.6 2.4-1 4-1 3 0 6 2 6 5", load: () => import("./validators.js") },
+  { id: "accounts", label: "Accounts", icon: "M3 7h15a3 3 0 013 3v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7zm0 0l2-3h11l1 3M16 14h3", load: () => import("./accounts.js") },
+  { id: "spells", label: "Spells", icon: "M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4L12 2z", load: () => import("./spells.js") },
+  { id: "keys", label: "Vote keys", icon: "M14 10a5 5 0 10-4.9 5L9 18h3v3h3v-3l2-2v-3l-3-3zm-4-1a1 1 0 100-2 1 1 0 000 2z", load: () => import("./keys.js") },
+  { id: "moon", label: "The moon", icon: "M20 14.5A8.5 8.5 0 119.5 4a7 7 0 0010.5 10.5z", load: () => import("./moon.js") },
+];
+const DEFAULT_PAGE = "circle";
+const TOAST_MS = 4500;
+const EVENT_RETRY_MS = 1500;
+
+// ── State ──────────────────────────────────────────────────────────────
+let state = null;
+let current = null; // the page being shown: { def, mod, root }
+const pages = new Map();
+
+/** The validator's colour; wallets are moonlight. */
+function colorOf(name) {
+  const index = state ? state.validators.findIndex((v) => v.name === name) : -1;
+  if (index < 0) return "var(--moonlight)";
+  return index < 8 ? `var(--v${index + 1})` : "var(--v-other)";
+}
+
+export async function api(path, params = {}, method = "POST") {
+  const query = new URLSearchParams(params).toString();
+  let response;
+  try {
+    response = await fetch(`/api/${path}${query ? `?${query}` : ""}`, { method });
+  } catch {
+    throw new Error("The node is not answering. Is `coven gather --serve` still running?");
+  }
+  const body = await response.json().catch(() => ({ ok: false, error: `The node answered ${response.status}` }));
+  if (!response.ok || body.ok === false) throw new Error(body.error || "Something went wrong");
+  return body;
+}
+
+export function toast(message, bad = false) {
+  const el = h("div", { class: bad ? "toast bad" : "toast" }, message);
+  $("#toasts").append(el);
+  setTimeout(() => el.remove(), TOAST_MS);
+}
+
+/** Runs an action, shows its message (or its error) as a toast. */
+export async function act(path, params, method) {
+  try {
+    const reply = await api(path, params, method);
+    if (reply.message) toast(reply.message);
+    return reply;
+  } catch (error) {
+    toast(error.message, true);
+    return null;
+  }
+}
+
+const ctx = { api, act, toast, colorOf, openSend, state: () => state };
+
+// ── Getting the state ──────────────────────────────────────────────────
+let fetching = false;
+let again = false;
+async function refresh() {
+  if (fetching) { again = true; return; }
+  fetching = true;
+  try {
+    const response = await fetch("/api/state");
+    state = await response.json();
+    show();
+  } catch {
+    setLink(false);
+  } finally {
+    fetching = false;
+    if (again) { again = false; refresh(); }
+  }
+}
+
+function listen() {
+  const events = new EventSource("/api/events");
+  events.addEventListener("tick", refresh);
+  events.onopen = () => { setLink(true); refresh(); };
+  events.onerror = () => {
+    setLink(false);
+    events.close();
+    setTimeout(listen, EVENT_RETRY_MS);
+  };
+}
+
+function setLink(up) {
+  $("#link-dot").className = up ? "dot live" : "dot down";
+  $("#link-text").textContent = up ? (state ? `Slot ${group(state.slot)}` : "Connected") : "Not connected";
+}
+
+// ── Pages ──────────────────────────────────────────────────────────────
+function buildNav() {
+  const ns = "http://www.w3.org/2000/svg";
+  fill($("#nav"), PAGES.map((page) => {
+    const icon = document.createElementNS(ns, "svg");
+    icon.setAttribute("viewBox", "0 0 24 24");
+    icon.setAttribute("fill", "none");
+    icon.setAttribute("stroke", "currentColor");
+    icon.setAttribute("stroke-width", "1.6");
+    icon.setAttribute("stroke-linecap", "round");
+    icon.setAttribute("stroke-linejoin", "round");
+    icon.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", page.icon);
+    icon.append(path);
+    return h("li", {}, h("a", { href: `#/${page.id}`, "data-page": page.id }, icon, h("span", {}, page.label)));
+  }));
+}
+
+async function route() {
+  const id = location.hash.replace(/^#\//, "") || DEFAULT_PAGE;
+  const def = PAGES.find((page) => page.id === id) || PAGES.find((page) => page.id === DEFAULT_PAGE);
+  for (const link of document.querySelectorAll("#nav a")) {
+    if (link.dataset.page === def.id) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  if (!pages.has(def.id)) {
+    const mod = await def.load();
+    const root = h("section", { class: "view", "data-page": def.id, hidden: true });
+    $("#main").append(root);
+    mod.mount(root, ctx);
+    pages.set(def.id, { def, mod, root });
+  }
+  for (const page of pages.values()) page.root.hidden = page.def.id !== def.id;
+  current = pages.get(def.id);
+  document.title = `${current.mod.title} · Coven`;
+  $("#title").textContent = current.mod.title;
+  show();
+  window.scrollTo(0, 0);
+}
+
+function show() {
+  if (!state) return;
+  updateControls();
+  showNetwork();
+  setLink(true);
+  if (current) {
+    $("#lede").textContent = current.mod.lede ? current.mod.lede(state) : "";
+    current.mod.update(state, ctx);
+  }
+  if ($("#send").open) fillSendChoices();
+}
+
+/** Which chain this is, so play money is never mistaken for the real thing. */
+function showNetwork() {
+  const el = $("#network");
+  const rehearsal = state.network === "mainnet";
+  el.className = `network ${rehearsal ? "rehearsal" : "testnet"}`;
+  el.textContent = rehearsal
+    ? "Mainnet rehearsal: the real rules on one machine, with public keys. Not a live chain."
+    : "Testnet: play money. The faucet is open.";
+}
+
+// ── The clock buttons ──────────────────────────────────────────────────
+function updateControls() {
+  $("#play").textContent = state.paused ? "Resume" : "Pause";
+  const pace = $("#pace");
+  if (document.activeElement !== pace) {
+    const options = [...pace.options].map((o) => Number(o.value));
+    pace.value = String(options.reduce((best, o) => (Math.abs(o - state.pace_ms) < Math.abs(best - state.pace_ms) ? o : best)));
+  }
+}
+
+function wireControls() {
+  $("#play").addEventListener("click", () => act("control", { action: state.paused ? "resume" : "pause" }));
+  $("#step").addEventListener("click", () => act("control", { action: "step" }));
+  $("#pace").addEventListener("change", (e) => act("control", { pace: e.target.value }));
+}
+
+// ── The Send sheet ─────────────────────────────────────────────────────
+const sendDialog = () => $("#send");
+
+function accountNames() {
+  return [...state.validators, ...state.wallets].map((a) => a.name);
+}
+
+function fillSendChoices() {
+  const from = $("#send-from");
+  const wanted = from.value;
+  fill(from, accountNames().map((name) => h("option", { value: name }, name)));
+  if (accountNames().includes(wanted)) from.value = wanted;
+  fill($("#send-names"), accountNames().map((name) => h("option", { value: name })));
+  $("#asset-sabbat").textContent = state.main_coin.name;
+  $("#asset-coin").textContent = state.coin.name;
+  $("#asset-token").textContent = state.token.name;
+  describeAsset();
+}
+
+const chosenAsset = () => document.querySelector("#send-form input[name=asset]:checked").value;
+
+function describeAsset() {
+  const asset = chosenAsset();
+  const spender = state.validators.concat(state.wallets).find((a) => a.name === $("#send-from").value);
+  const mine = {
+    coin: spender && `${group(spender.coins)} ${state.coin.symbol}`,
+    sabbat: spender && `${tokens(spender.sabbat, state.main_coin.decimals, state.main_coin.decimals)} ${state.main_coin.symbol}`,
+    token: spender && `${tokens(spender.tokens, state.token.decimals)} ${state.token.symbol}`,
+  }[asset];
+  const rule = {
+    coin: "Whole numbers only.",
+    sabbat: `Up to ${state.main_coin.decimals} decimal places.`,
+    token: `Up to ${state.token.decimals} decimal places.`,
+  }[asset];
+  const fee = `Every transfer also pays a small fee in ${state.main_coin.symbol} (at least ${tokens(state.params.fee_base, state.main_coin.decimals, state.main_coin.decimals)}).`;
+  $("#send-note").textContent = `${mine ? `${$("#send-from").value} has ${mine}. ` : ""}${rule} ${fee} It arrives in the next block.`;
+}
+
+export function openSend(prefill = {}) {
+  if (!state) return;
+  fillSendChoices();
+  if (prefill.from) $("#send-from").value = prefill.from;
+  if (prefill.asset) document.querySelector(`#send-form input[value=${prefill.asset}]`).checked = true;
+  $("#send-to").value = prefill.to || "";
+  $("#send-amount").value = "";
+  $("#send-error").hidden = true;
+  describeAsset();
+  sendDialog().showModal();
+  $(prefill.to ? "#send-amount" : "#send-to").focus();
+}
+
+function wireSend() {
+  $("#open-send").addEventListener("click", () => openSend());
+  $("#send-cancel").addEventListener("click", () => sendDialog().close());
+  $("#send-form").addEventListener("change", describeAsset);
+  $("#send-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const asset = chosenAsset();
+    const params = { from: $("#send-from").value, to: $("#send-to").value.trim(), amount: $("#send-amount").value.trim() };
+    try {
+      const reply = asset === "token"
+        ? await api("token", { ...params, method: "transfer" })
+        : await api("send", { ...params, coin: asset === "sabbat" ? "sabbat" : "esbat" });
+      toast(reply.message);
+      sendDialog().close();
+    } catch (error) {
+      $("#send-error").textContent = error.message;
+      $("#send-error").hidden = false;
+    }
+  });
+}
+
+// ── Go ─────────────────────────────────────────────────────────────────
+buildNav();
+wireControls();
+wireSend();
+window.addEventListener("hashchange", route);
+listen();
+refresh().then(route);

@@ -1,0 +1,3 @@
+# Lets you run the CLI without installing it:  cargo coven test
+[alias]
+coven = "run --release --quiet -p coven-cli --"

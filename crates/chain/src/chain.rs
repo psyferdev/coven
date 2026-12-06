@@ -1,0 +1,631 @@
+//! `Chain`: the state of the whole chain, and the rule for moving it forward.
+//!
+//! ```text
+//! ledger     coin balances + transaction numbers
+//! spells     every deployed spell and its storage
+//! votekeys   who may vote, with which key, from which slot
+//! ```
+//!
+//! One slot at a time: a leader proposes a block, validators vote on it, and
+//! once more than two thirds have voted it is FINAL at once (there is no
+//! waiting for confirmations and no fork to wait out). Then its transactions
+//! run and the validators who were useful get paid.
+//!
+//! Dev notes:
+//! - **The leader of slot `s` is validator number `s mod n`** in address
+//!   order. Simple and fair; not hidden (anyone can see who is next). A real
+//!   chain would pick leaders with randomness the leader cannot bias.
+//! - **If no block becomes final, the slot is skipped** (`skip_slot`). There
+//!   is no retry inside a slot and no leader replacement: the next slot has a
+//!   new leader. This keeps the rules tiny.
+//! - **A block's transactions are checked by the leader** (`admit`) before
+//!   they go in. At `finalize` an invalid one is skipped and reported, which
+//!   is lenient; a real chain would treat the whole block as invalid.
+//! - **Who may vote is a seat (`seats.rs`) plus a live vote key
+//!   (`votekeys.rs`).** The circle changes only at a new moon. One account is
+//!   one seat is one vote, however many nodes it runs.
+//! - **Fees are charged around each transaction** (`fees.rs`): reserve the
+//!   most it can cost, run it, refund what it did not use, and share what is
+//!   left among the slot's validators at the end of the slot.
+//! - **What is not here:** networking, a mempool, fork choice, and slashing.
+//!   `Chain` is the state machine; the devnet (`devnet.rs`) drives it.
+
+use crate::announce::{self, Verified};
+use crate::block::{vote_message, Block, Vote};
+use crate::error::{Error, Result};
+use crate::fees::{self, FEE_POOL};
+use crate::genesis::Genesis;
+use crate::hash::Hash;
+use crate::ledger::{Coin, Ledger};
+use crate::network::{Network, Params};
+use crate::report::{Finalized, Released, Reward, TxKind, TxOutcome, TxReport};
+use crate::rewards::{self, Utility};
+use crate::seats::Seats;
+use crate::settings::{
+    MAINNET_SBBT_SUPPLY, MAX_SEATS, MAX_TXS_PER_BLOCK, MAX_TX_GAS, MIN_SEATS, POINTS_PER_TX,
+    POINTS_PROPOSE, POINTS_VOTE, QUORUM_DEN, QUORUM_NUM,
+};
+use crate::spells::Registry;
+use crate::tx::{Body, SignedTx, Tx};
+use crate::votekeys::{Accepted, VoteKeys};
+use coven_spells::Address;
+use coven_vm::Vm;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub struct Chain {
+    pub ledger: Ledger,
+    pub spells: Registry,
+    pub votekeys: VoteKeys,
+    pub seats: Seats,
+    /// Runs the Wasm spells that `Body::Deploy` puts on the chain.
+    vm: Vm,
+    /// The rules that differ between the testnet and the mainnet.
+    params: Params,
+    head: Hash,
+    next_slot: u64,
+    utility: BTreeMap<Address, Utility>,
+}
+
+impl Chain {
+    /// Starts a TESTNET chain whose first validators are given by their
+    /// first-key announcements (each must go live at slot 0), with nothing
+    /// else created. Each founding seat gets its bond created at genesis (a
+    /// founding allocation); every later seat pays for its own. For anything
+    /// else, build a `Genesis` and use `from_genesis`.
+    pub fn new(founders: &[Vec<u8>]) -> Result<Self> {
+        Self::from_genesis(&Genesis {
+            network: Network::Testnet,
+            founders: founders.to_vec(),
+            allocations: Vec::new(),
+        })
+    }
+
+    /// Starts a chain from a genesis. Mainnet is held to its rules here: the
+    /// Sabbat created must be EXACTLY `MAINNET_SBBT_SUPPLY`, and the circle
+    /// must start with between `MIN_SEATS` and `MAX_SEATS` founders.
+    pub fn from_genesis(genesis: &Genesis) -> Result<Self> {
+        let params = genesis.network.params();
+        let bad = |why: String| Err(Error::BadGenesis(why));
+        if genesis.allocations.iter().any(|a| a.amount == 0) {
+            return bad("an allocation of zero".into());
+        }
+        if genesis.network == Network::Mainnet {
+            let total = genesis.allocated(Coin::Sabbat);
+            if total != MAINNET_SBBT_SUPPLY {
+                return bad(format!(
+                    "mainnet Sabbat must total exactly {MAINNET_SBBT_SUPPLY} smallest units \
+                     (100,000,000 coins), this genesis creates {total}"
+                ));
+            }
+            if !(MIN_SEATS..=MAX_SEATS).contains(&genesis.founders.len()) {
+                return bad(format!(
+                    "mainnet needs {MIN_SEATS} to {MAX_SEATS} founders, this genesis has {}",
+                    genesis.founders.len()
+                ));
+            }
+        }
+
+        let mut votekeys = VoteKeys::default();
+        let mut ledger = Ledger::default();
+        let mut seats = Seats::default();
+        for bytes in &genesis.founders {
+            let founder = votekeys.announce_genesis(bytes)?.account;
+            ledger.mint(founder, params.seat_bond)?;
+            ledger.lock(founder, params.seat_bond)?;
+            seats.open(founder, params.seat_bond);
+        }
+        for allocation in &genesis.allocations {
+            ledger.mint_coin(allocation.coin, allocation.who, allocation.amount)?;
+        }
+        Ok(Self {
+            ledger,
+            spells: Registry::default(),
+            votekeys,
+            seats,
+            vm: Vm::default(),
+            params,
+            // The first block must build on THIS genesis and no other.
+            head: genesis.id(),
+            next_slot: 0,
+            utility: BTreeMap::new(),
+        })
+    }
+
+    // ── Reading ─────────────────────────────────────────────────────────
+    /// Which network this chain is.
+    pub fn network(&self) -> Network {
+        self.params.network
+    }
+
+    /// The rules that differ between networks.
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// The slot the chain is waiting to fill.
+    pub fn next_slot(&self) -> u64 {
+        self.next_slot
+    }
+
+    /// The id of the last final block.
+    pub fn head(&self) -> Hash {
+        self.head
+    }
+
+    /// Who may vote at `slot`: a seat that has not left, with a live vote key.
+    pub fn validators(&self, slot: u64) -> Vec<Address> {
+        self.votekeys
+            .validators_at(slot)
+            .into_iter()
+            .filter(|who| self.seats.active_at(*who, slot))
+            .collect()
+    }
+
+    /// Who proposes at `slot`. `None` if nobody can vote then.
+    pub fn leader(&self, slot: u64) -> Option<Address> {
+        let validators = self.validators(slot);
+        let index = usize::try_from(slot % validators.len().max(1) as u64).ok()?;
+        validators.get(index).copied()
+    }
+
+    /// Votes needed to finalize with `validators` voters: more than 2/3.
+    /// One account is one vote, whatever it holds and however many nodes it runs
+    /// (see `settings.rs`).
+    pub fn quorum(validators: usize) -> usize {
+        validators * QUORUM_NUM / QUORUM_DEN + 1
+    }
+
+    /// Everyone's running record, in address order.
+    pub fn utility(&self) -> &BTreeMap<Address, Utility> {
+        &self.utility
+    }
+
+    // ── Building blocks ─────────────────────────────────────────────────
+    /// Checks a transaction could go in a block at `slot`. `nonces` tracks the
+    /// transaction numbers already used by earlier transactions in the SAME
+    /// block, so one sender can put several in a row.
+    pub fn admit(&self, slot: u64, tx: &Tx, nonces: &mut BTreeMap<Address, u64>) -> Result<()> {
+        match tx {
+            Tx::Signed(signed) => {
+                let sender = signed.sender(self.params.network)?;
+                let expected = nonces
+                    .get(&sender)
+                    .copied()
+                    .unwrap_or_else(|| self.ledger.nonce(sender));
+                if signed.nonce != expected {
+                    return Err(Error::BadNonce {
+                        expected,
+                        got: signed.nonce,
+                    });
+                }
+                // Each transaction is checked against the balance as it is now,
+                // not after the ones before it in the same block. A sender that
+                // cannot actually afford several is refused again when the
+                // block runs (`apply_signed`), which costs the block a slot
+                // in its list but never breaks a rule.
+                self.check_fee(sender, &signed.body)?;
+                nonces.insert(sender, expected + 1);
+                Ok(())
+            }
+            Tx::Announce(bytes) => {
+                let verified = self.votekeys.check(slot, bytes)?;
+                if !self.seats.holds(verified.account) {
+                    self.check_application(&verified)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The sender must hold the most the transaction can cost, in Sabbat.
+    fn check_fee(&self, sender: Address, body: &Body) -> Result<()> {
+        let need = fees::cap(body);
+        let have = self.ledger.balance_of(Coin::Sabbat, sender);
+        if have < need {
+            return Err(Error::CannotPayFee { have, need });
+        }
+        Ok(())
+    }
+
+    /// Whether an account without a seat may apply for one with this first
+    /// key: it must go live on a new moon, there must be room, and the
+    /// account must hold the bond.
+    fn check_application(&self, verified: &Verified) -> Result<()> {
+        self.seats.check_join(verified.activation_slot)?;
+        let have = self.ledger.balance(verified.account);
+        let need = self.params.seat_bond;
+        if have < need {
+            return Err(Error::InsufficientFunds { have, need });
+        }
+        Ok(())
+    }
+
+    // ── Moving forward ──────────────────────────────────────────────────
+    /// Makes `block` final if enough valid votes back it, runs its
+    /// transactions, and pays the validators. Nothing changes if it fails.
+    pub fn finalize(&mut self, block: &Block, votes: &[Vote]) -> Result<Finalized> {
+        let slot = block.slot;
+        if slot != self.next_slot {
+            return Err(Error::WrongSlot {
+                expected: self.next_slot,
+                got: slot,
+            });
+        }
+        if block.parent != self.head {
+            return Err(Error::WrongParent);
+        }
+        let leader = self
+            .leader(slot)
+            .ok_or(Error::NoQuorum { have: 0, need: 1 })?;
+        if block.proposer != leader {
+            return Err(Error::WrongProposer {
+                slot,
+                expected: leader,
+                got: block.proposer,
+            });
+        }
+
+        // Count only votes that check out: right block, a validator, once each,
+        // and a real signature from that validator's vote key for this slot.
+        // The signed message names the voter, so a signature cannot be reused
+        // by another account (see `block.rs`). Votes are counted per ACCOUNT:
+        // a second vote from the same account, from whatever machine, is a
+        // bad vote.
+        let validators = self.validators(slot);
+        let block_id = block.hash();
+        let mut voters = BTreeSet::new();
+        let mut bad_votes = 0;
+        for vote in votes {
+            let good = vote.slot == slot
+                && vote.block == block_id
+                && validators.contains(&vote.voter)
+                && !voters.contains(&vote.voter)
+                && self
+                    .votekeys
+                    .verify_vote(
+                        vote.voter,
+                        slot,
+                        &vote_message(vote.voter, slot, &block_id),
+                        &vote.signature,
+                    )
+                    .is_ok();
+            if good {
+                voters.insert(vote.voter);
+            } else {
+                bad_votes += 1;
+            }
+        }
+        let quorum = Self::quorum(validators.len());
+        if voters.len() < quorum {
+            return Err(Error::NoQuorum {
+                have: voters.len(),
+                need: quorum,
+            });
+        }
+
+        // Final. Run the transactions, then pay.
+        let txs: Vec<TxReport> = block.txs.iter().map(|tx| self.apply(slot, tx)).collect();
+        let gas_used = txs.iter().map(|tx| gas_of(&tx.outcome)).sum();
+        let fees: u128 = txs.iter().map(|tx| tx.fee).sum();
+        let served = txs
+            .iter()
+            .filter(|tx| matches!(tx.outcome, TxOutcome::Ok { .. } | TxOutcome::Moved))
+            .count() as u64;
+
+        let absent: Vec<Address> = validators
+            .iter()
+            .copied()
+            .filter(|who| !voters.contains(who))
+            .collect();
+        let rewards = self.pay(slot, validators.len(), block.proposer, &voters, served)?;
+        self.record(block.proposer, &voters, &absent, served, &rewards);
+
+        self.head = block_id;
+        self.next_slot = slot + 1;
+        let released = self.release_bonds()?;
+        Ok(Finalized {
+            block: block_id,
+            proposer: block.proposer,
+            voters: voters.into_iter().collect(),
+            absent,
+            bad_votes,
+            quorum,
+            txs,
+            gas_used,
+            fees,
+            rewards,
+            released,
+        })
+    }
+
+    /// Gives back the bond of every seat that has stopped voting (see
+    /// `Seats::release_due`). Runs after each final block, so a skipped slot
+    /// only delays a release until the next final one.
+    fn release_bonds(&mut self) -> Result<Vec<Released>> {
+        let mut released = Vec::new();
+        for (who, amount) in self.seats.release_due(self.next_slot) {
+            self.ledger.unlock(who, amount)?;
+            released.push(Released { who, amount });
+        }
+        Ok(released)
+    }
+
+    /// Gives up on the current slot: no block, no rewards. The leader's missed
+    /// turn is recorded. Returns who was supposed to lead.
+    pub fn skip_slot(&mut self) -> Option<Address> {
+        let leader = self.leader(self.next_slot);
+        if let Some(leader) = leader {
+            self.utility.entry(leader).or_default().missed_turns += 1;
+        }
+        self.next_slot += 1;
+        leader
+    }
+
+    // ── Internals ───────────────────────────────────────────────────────
+    /// Runs one transaction. Never fails the block: the result says what
+    /// happened.
+    fn apply(&mut self, slot: u64, tx: &Tx) -> TxReport {
+        match tx {
+            Tx::Announce(bytes) => self.apply_announce(slot, bytes),
+            Tx::Signed(signed) => self.apply_signed(slot, signed),
+        }
+    }
+
+    fn apply_announce(&mut self, slot: u64, bytes: &[u8]) -> TxReport {
+        let sender = announce::verify(bytes).ok().map(|v| v.account);
+        let outcome = match self.accept_announcement(slot, bytes) {
+            Ok((done, opened_seat)) => TxOutcome::Announced {
+                first_slot: done.first_slot,
+                joined: opened_seat,
+            },
+            Err(error) => TxOutcome::Rejected {
+                reason: error.to_string(),
+            },
+        };
+        TxReport {
+            sender,
+            kind: TxKind::Announce,
+            outcome,
+            fee: 0,
+        }
+    }
+
+    /// Accepts a vote-key announcement. From an account that holds a seat it
+    /// is a rotation. From one that does not, it is an application: the seat
+    /// opens and the bond is locked. Returns whether a seat opened.
+    fn accept_announcement(&mut self, slot: u64, bytes: &[u8]) -> Result<(Accepted, bool)> {
+        let verified = self.votekeys.check(slot, bytes)?;
+        let applying = !self.seats.holds(verified.account);
+        if applying {
+            self.check_application(&verified)?;
+        }
+        // Everything was checked above, so neither step below can fail
+        // halfway and leave a key without a bond.
+        let done = self.votekeys.announce(slot, bytes)?;
+        if applying {
+            let bond = self.params.seat_bond;
+            self.ledger.lock(done.account, bond)?;
+            self.seats.open(done.account, bond);
+        }
+        Ok((done, applying))
+    }
+
+    fn apply_signed(&mut self, slot: u64, tx: &SignedTx) -> TxReport {
+        let kind = match &tx.body {
+            Body::Transfer { coin, to, amount } => TxKind::Transfer {
+                coin: *coin,
+                to: *to,
+                amount: *amount,
+            },
+            Body::Call { spell, .. } => TxKind::Call { spell: *spell },
+            Body::Leave => TxKind::Leave,
+            Body::Deploy { wasm, .. } => TxKind::Deploy { bytes: wasm.len() },
+        };
+        let rejected = |sender, error: Error| TxReport {
+            sender,
+            kind: kind.clone(),
+            outcome: TxOutcome::Rejected {
+                reason: error.to_string(),
+            },
+            fee: 0,
+        };
+
+        let sender = match tx.sender(self.params.network) {
+            Ok(sender) => sender,
+            Err(error) => return rejected(None, error),
+        };
+        // Refused before it costs anything: a wrong number, or a sender that
+        // cannot cover the most it could cost. Neither uses the number.
+        let expected = self.ledger.nonce(sender);
+        if tx.nonce != expected {
+            return rejected(
+                Some(sender),
+                Error::BadNonce {
+                    expected,
+                    got: tx.nonce,
+                },
+            );
+        }
+        if let Err(error) = self.check_fee(sender, &tx.body) {
+            return rejected(Some(sender), error);
+        }
+        // Reserve the most it can cost. Cannot fail: the balance was just
+        // checked and nothing has moved since.
+        let cap = fees::cap(&tx.body);
+        if self
+            .ledger
+            .transfer_coin(Coin::Sabbat, sender, FEE_POOL, cap)
+            .and_then(|()| self.ledger.use_nonce(sender, tx.nonce))
+            .is_err()
+        {
+            return rejected(Some(sender), Error::Malformed("fee reservation"));
+        }
+
+        let outcome = match &tx.body {
+            Body::Transfer { coin, to, amount } => {
+                match self.ledger.transfer_coin(*coin, sender, *to, *amount) {
+                    Ok(()) => TxOutcome::Moved,
+                    Err(error) => TxOutcome::Failed {
+                        reason: error.to_string(),
+                        gas_used: 0,
+                    },
+                }
+            }
+            Body::Leave => match self.seats.request_exit(sender, slot) {
+                Ok(leaves_at) => TxOutcome::Leaving { leaves_at },
+                Err(error) => TxOutcome::Failed {
+                    reason: error.to_string(),
+                    gas_used: 0,
+                },
+            },
+            Body::Deploy {
+                salt,
+                gas_limit,
+                wasm,
+                init,
+            } => {
+                let gas = (*gas_limit).min(MAX_TX_GAS);
+                match self
+                    .spells
+                    .deploy_wasm(&self.vm, sender, *salt, wasm, init, slot, gas)
+                {
+                    Ok(done) => TxOutcome::Deployed {
+                        spell: done.address,
+                        gas_used: done.gas_used,
+                        events: done.events,
+                    },
+                    Err(error) => {
+                        let gas_used = match &error {
+                            Error::InitFailed { gas_used, .. } => *gas_used,
+                            _ => 0,
+                        };
+                        TxOutcome::Failed {
+                            reason: error.to_string(),
+                            gas_used,
+                        }
+                    }
+                }
+            }
+            Body::Call {
+                spell,
+                gas_limit,
+                input,
+            } => {
+                let gas = (*gas_limit).min(MAX_TX_GAS);
+                match self.spells.call(*spell, sender, slot, gas, input) {
+                    Ok(done) => match done.result {
+                        Ok(_) => TxOutcome::Ok {
+                            gas_used: done.gas_used,
+                            events: done.events,
+                        },
+                        Err(error) => TxOutcome::Failed {
+                            reason: error.to_string(),
+                            gas_used: done.gas_used,
+                        },
+                    },
+                    Err(error) => TxOutcome::Failed {
+                        reason: error.to_string(),
+                        gas_used: 0,
+                    },
+                }
+            }
+        };
+
+        // What it really cost; the rest of the reservation goes back.
+        let fee = fees::due(&tx.body, gas_of(&outcome));
+        if cap > fee {
+            // Cannot fail: the pool holds at least what was reserved.
+            let _ = self
+                .ledger
+                .transfer_coin(Coin::Sabbat, FEE_POOL, sender, cap - fee);
+        }
+        TxReport {
+            sender: Some(sender),
+            kind,
+            outcome,
+            fee,
+        }
+    }
+
+    /// Creates this slot's reward and shares it, and the slot's fees, by
+    /// utility points. `seats` is how many seats could vote this slot.
+    fn pay(
+        &mut self,
+        slot: u64,
+        seats: usize,
+        proposer: Address,
+        voters: &BTreeSet<Address>,
+        txs_served: u64,
+    ) -> Result<Vec<Reward>> {
+        let mut points: BTreeMap<Address, u64> = BTreeMap::new();
+        for voter in voters {
+            *points.entry(*voter).or_default() += POINTS_VOTE;
+        }
+        *points.entry(proposer).or_default() += POINTS_PROPOSE + POINTS_PER_TX * txs_served;
+
+        let points: Vec<(Address, u64)> = points.into_iter().collect();
+        let pool = self.params.reward_pool(slot, seats);
+        let fee_pool = self.ledger.balance_of(Coin::Sabbat, FEE_POOL);
+        let shares = rewards::split(pool, &points, proposer);
+        let fee_shares = rewards::split(fee_pool, &points, proposer);
+
+        let mut paid = Vec::with_capacity(shares.len());
+        for (((who, amount), (_, fees)), (_, earned_points)) in
+            shares.into_iter().zip(fee_shares).zip(&points)
+        {
+            self.ledger.mint(who, amount)?;
+            self.ledger
+                .transfer_coin(Coin::Sabbat, FEE_POOL, who, fees)?;
+            paid.push(Reward {
+                who,
+                points: *earned_points,
+                amount,
+                fees,
+            });
+        }
+        Ok(paid)
+    }
+
+    /// Updates everyone's running record after a final slot.
+    fn record(
+        &mut self,
+        proposer: Address,
+        voters: &BTreeSet<Address>,
+        absent: &[Address],
+        txs_served: u64,
+        paid: &[Reward],
+    ) {
+        for reward in paid {
+            let entry = self.utility.entry(reward.who).or_default();
+            entry.earned += reward.amount;
+            entry.earned_fees += reward.fees;
+        }
+        for voter in voters {
+            let entry = self.utility.entry(*voter).or_default();
+            entry.votes += 1;
+            entry.points += POINTS_VOTE;
+        }
+        for missing in absent {
+            self.utility.entry(*missing).or_default().missed_votes += 1;
+        }
+        let entry = self.utility.entry(proposer).or_default();
+        entry.proposals += 1;
+        entry.txs_served += txs_served;
+        entry.points += POINTS_PROPOSE + POINTS_PER_TX * txs_served;
+    }
+}
+
+/// The gas an outcome used, whether it worked or not.
+fn gas_of(outcome: &TxOutcome) -> u64 {
+    match outcome {
+        TxOutcome::Ok { gas_used, .. }
+        | TxOutcome::Deployed { gas_used, .. }
+        | TxOutcome::Failed { gas_used, .. } => *gas_used,
+        _ => 0,
+    }
+}
+
+/// How many transactions a leader may put in one block.
+pub const fn block_capacity() -> usize {
+    MAX_TXS_PER_BLOCK
+}
