@@ -55,6 +55,21 @@ impl Wallet {
         )
     }
 
+    /// Signs `message` for a spell to check with `ctx.verify`: the wire
+    /// format (`[scheme][public key][signature]`) over
+    /// `SPELL_MESSAGE_DOMAIN || message`, so it can never pass as a
+    /// transaction.
+    pub fn sign_for_spell(&mut self, message: &[u8]) -> Result<Vec<u8>> {
+        let mut signed = crate::spells::SPELL_MESSAGE_DOMAIN.to_vec();
+        signed.extend_from_slice(message);
+        let signature = self.identity.sign(&signed)?;
+        Ok(pq_crypto::wire::encode(
+            DEFAULT_BACKEND,
+            &self.identity.public_key(),
+            &signature,
+        ))
+    }
+
     /// Signs a transaction, for `network`, as this wallet's account.
     pub fn sign_tx(&mut self, network: Network, nonce: u64, body: Body) -> Result<SignedTx> {
         SignedTx::sign(network, DEFAULT_BACKEND, &mut *self.identity, nonce, body)

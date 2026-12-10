@@ -1,7 +1,7 @@
 // The moon page: a 3D moon showing the chain's moon, or tonight's real one.
 //
-// The chain's moon is chain *time* told in phases: one moon is 32 slots,
-// eight phases of four slots each. It is plain arithmetic on the slot number,
+// The chain's moon is chain *time* told in phases: one moon is eight
+// phases of 333 slots each (the page reads the real numbers from the node). It is plain arithmetic on the slot number,
 // so every node agrees on it without talking. The real moon is only here for
 // company: nothing on the chain depends on it.
 //
@@ -100,5 +100,5 @@ function refresh() {
       h("span", { class: "in" }, inSlots(event.in)),
       h("span", {}, event.what === "the moon turns" ? `The moon turns: ${event.who}` : `${event.what[0].toUpperCase()}${event.what.slice(1)}: ${event.who}`))));
 
-  parts.note.textContent = `One moon is ${state.moon.per_moon} slots, eight phases of ${state.moon.per_phase} slots each. The log marks each phase, and by default a vote key lasts exactly one moon. The moon names time, and has one job in the rules: the circle of validators changes only at a new moon.`;
+  parts.note.textContent = `One moon is ${state.moon.per_moon} slots, eight phases of ${state.moon.per_phase} slots each. The log marks each phase. The moon names time, and has one job in the rules: the circle of validators changes only at a new moon.`;
 }

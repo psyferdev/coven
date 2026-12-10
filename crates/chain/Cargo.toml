@@ -11,8 +11,13 @@ coven-vm = { path = "../vm" }
 pq-crypto = { path = "../crypto" }
 pq-votes = { path = "../votes" }
 sha3 = "0.10"
+# Hashes spells can ask for (`ctx.hash`): SHA-256, and BLAKE3 in pure Rust.
+sha2 = "0.10"
+blake3 = { version = "1", default-features = false, features = ["pure"] }
 thiserror = "2"
 
 [dev-dependencies]
+# Spells written with the #[spell] macro, run natively in tests.
+coven-sdk = { path = "../sdk" }
 # Lets a test write a tiny Wasm spell as readable text.
 wat = "1"

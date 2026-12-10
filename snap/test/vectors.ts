@@ -11,11 +11,19 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 import {
   COINS,
+  encodeCallBody,
+  encodeDeployBody,
   encodeTransferBody,
+  signBody,
+  spaceCreateInput,
+  spaceSetInput,
+  txId,
   identityFromSeed,
   parseTransferParams,
   signTransfer,
   type TransferRequest,
+  encodeCallWithBody,
+  signSpellMessage,
 } from '../src/coven.ts';
 
 export const FIXTURES = new URL('../../crates/chain/tests/fixtures/', import.meta.url);
@@ -79,3 +87,41 @@ export function writeSnapVector(): void {
 }
 
 export { COINS, encodeTransferBody, hexToBytes };
+
+/**
+ * What `call-vector.txt` must contain: two spell calls signed by the browser
+ * wallet's code (a space, and a value saved in it), for the Rust chain to
+ * decode and check (crates/chain/tests/snap.rs).
+ */
+export function makeCallVector(spaces: string): string {
+  const identity = identityFromSeed(SEED);
+  const create = spaceCreateInput('witch house', '<p>blessed be</p>', 'console.log(1)', 'p{color:plum}');
+  const set = spaceSetInput(7n, 'note', 'hello');
+  const one = signBody(identity, 'testnet', 4n, encodeCallBody(spaces, 150_000n, create), { deterministic: true });
+  const two = signBody(identity, 'mainnet', 5n, encodeCallBody(spaces, 20_000n, set), { deterministic: true });
+  return [
+    `address=${identity.address}`,
+    `spell=${spaces}`,
+    `create_input=${bytesToHex(create)}`,
+    `create_tx=${one.tx}`,
+    `create_id=${txId(one.tx)}`,
+    `set_input=${bytesToHex(set)}`,
+    `set_tx=${two.tx}`,
+    `set_id=${txId(two.tx)}`,
+    `deploy_tx=${signBody(identity, 'testnet', 6n, encodeDeployBody(9n, 50_000n, DEPLOY_WASM, Uint8Array.of(7, 7)), { deterministic: true }).tx}`,
+    `callwith_tx=${signBody(identity, 'testnet', 7n, encodeCallWithBody(spaces, 30_000n, [{ coin: 'sabbat', amount: 2_500_000n }, { coin: 'esbat', amount: 3n }], Uint8Array.of(1, 2)), { deterministic: true }).tx}`,
+    `spell_message=${bytesToHex(SPELL_MESSAGE)}`,
+    `spell_signature=${signSpellMessage(identity, SPELL_MESSAGE, { deterministic: true })}`,
+    '',
+  ].join('\n');
+}
+
+/** A message a spell would check: an order signed off the chain. */
+export const SPELL_MESSAGE = new TextEncoder().encode('sell 10 for 100 by slot 900');
+
+/** The smallest valid Wasm module: the magic number and version. */
+export const DEPLOY_WASM = Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00);
+
+export function writeCallVector(spaces: string): void {
+  writeFileSync(new URL('call-vector.txt', FIXTURES), makeCallVector(spaces));
+}

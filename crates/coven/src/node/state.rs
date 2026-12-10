@@ -14,21 +14,24 @@
 //! - Names (`alice`, a wallet's name) are only a display layer. The chain
 //!   knows addresses; `Log` turns them into names.
 
+use super::explorer::{now_ms, Explorer};
 use super::json::{array, quote, Obj};
+use super::store::Store;
 use crate::log::{Log, Style};
 use coven_chain::{
-    next_new_moon, Chain, Coin, Devnet, Moon, Phase, SlotReport, SlotResult, COIN_NAME,
-    COIN_SYMBOL, FAUCET_COOLDOWN_SLOTS, FAUCET_ESBT, FAUCET_SBBT, FAUCET_TOKENS, FEE_BASE,
-    FEE_PER_DEPLOY_BYTE, FEE_PER_GAS, MAIN_COIN_NAME, MAIN_COIN_SYMBOL, MAX_SEATS,
-    MAX_TXS_PER_BLOCK, MAX_WALLETS, MIN_ACTIVATION_DELAY, MIN_SEATS, POINTS_PER_TX, POINTS_PROPOSE,
-    POINTS_VOTE, SBBT_DECIMALS, SBBT_UNIT, SLOTS_PER_MOON, SLOTS_PER_PHASE, SLOTS_PER_YEAR,
-    SLOT_SECONDS, TOKEN_UNIT,
+    next_new_moon, Chain, Coin, Devnet, Input, Moon, Phase, SlotReport, SlotResult, COIN_NAME,
+    COIN_SYMBOL, FAUCET_COOLDOWN_SLOTS, FAUCET_ESBT, FAUCET_SBBT, FEE_BASE, FEE_PER_DEPLOY_BYTE,
+    FEE_PER_GAS, MAIN_COIN_NAME, MAIN_COIN_SYMBOL, MAX_SEATS, MAX_TXS_PER_BLOCK, MAX_WALLETS,
+    MIN_ACTIVATION_DELAY, MIN_SEATS, POINTS_PER_TX, POINTS_PROPOSE, POINTS_VOTE, SBBT_DECIMALS,
+    SBBT_UNIT, SLOTS_PER_MOON, SLOTS_PER_PHASE, SLOTS_PER_YEAR, SLOT_SECONDS,
 };
-use coven_spells::{method, Address, Reader, Writer, DECIMALS, NAME, SYMBOL};
+use coven_spells::Address;
 use std::collections::VecDeque;
 
 // ── Settings ────────────────────────────────────────────────────────────
 /// Slots kept in memory, and the most the page can ask for.
+/// Public nodes: minutes between faucet taps from one visitor.
+const FAUCET_IP_MINUTES: u64 = 30;
 const HISTORY: usize = 300;
 /// Slots sent in each snapshot (enough for a chart, small enough to be quick).
 const SNAPSHOT_SLOTS: usize = 120;
@@ -44,17 +47,25 @@ pub struct Node {
     /// Plain text for the page.
     web: Log,
     history: VecDeque<String>,
+    /// What the explorer pages read (see `explorer.rs`).
+    pub(super) explorer: Explorer,
     pub paused: bool,
     pub pace_ms: u64,
     /// Goes up on every change. The page re-reads the snapshot when it moves.
     pub version: u64,
-    played: u64,
-    finalized: u64,
-    skipped: u64,
+    pub(super) played: u64,
+    pub(super) finalized: u64,
+    pub(super) skipped: u64,
     /// Slots the node plays by itself before it stops (`None` = forever).
     limit: Option<u64>,
     /// Terminal log text not printed yet. Printing happens outside the lock.
     outbox: Vec<String>,
+    /// Where the chain is kept between runs (`--data`), if anywhere.
+    pub(super) store: Option<Store>,
+    /// Spaces being written, shown in the editor's preview (see `spaces.rs`).
+    pub(super) previews: std::collections::HashMap<String, super::spaces::Preview>,
+    /// Public nodes: when each visitor last used the faucet.
+    faucet_visits: std::collections::HashMap<std::net::IpAddr, std::time::Instant>,
 }
 
 impl Node {
@@ -66,13 +77,12 @@ impl Node {
             terminal.name(address, &name);
             web.name(address, &name);
         }
-        terminal.name(net.token(), "token");
-        web.name(net.token(), "token");
         Self {
             net,
             terminal,
             web,
             history: VecDeque::new(),
+            explorer: Explorer::default(),
             paused: false,
             pace_ms,
             version: 1,
@@ -81,7 +91,38 @@ impl Node {
             skipped: 0,
             limit,
             outbox: Vec::new(),
+            store: None,
+            faucet_visits: std::collections::HashMap::new(),
+            previews: std::collections::HashMap::new(),
         }
+    }
+
+    /// A public node's faucet: one tap per visitor per `FAUCET_IP_MINUTES`.
+    /// A request with no known sender is refused rather than let through.
+    /// Returns the visitor, to `faucet_used` once the tap went through.
+    pub(super) fn faucet_gate(
+        &mut self,
+        client: Option<std::net::IpAddr>,
+    ) -> Result<std::net::IpAddr, String> {
+        let who = client.ok_or("the faucet cannot tell who is asking")?;
+        let wait = std::time::Duration::from_secs(FAUCET_IP_MINUTES * 60);
+        let now = std::time::Instant::now();
+        self.faucet_visits
+            .retain(|_, at| now.duration_since(*at) < wait);
+        if let Some(at) = self.faucet_visits.get(&who) {
+            let left = wait
+                .saturating_sub(now.duration_since(*at))
+                .as_secs()
+                .div_ceil(60);
+            return Err(format!(
+                "the faucet already gave to you; try again in {left} min"
+            ));
+        }
+        Ok(who)
+    }
+
+    pub(super) fn faucet_used(&mut self, who: std::net::IpAddr) {
+        self.faucet_visits.insert(who, std::time::Instant::now());
     }
 
     /// Whether the node should keep playing slots by itself.
@@ -92,24 +133,76 @@ impl Node {
     /// Plays one slot. Its terminal log text waits in the outbox.
     pub fn step(&mut self) {
         let report = self.net.step();
+        self.absorb(&report, now_ms());
+        let text = self.terminal.slot(&report);
+        self.outbox.push(text);
+    }
+
+    /// Plays a journal again (see `store.rs`). Returns how many slots it
+    /// replayed. Nothing is printed per slot; the explorer and the history
+    /// fill up as if the slots had just been played, with their old times.
+    pub fn replay(&mut self, inputs: &[Input]) -> Result<u64, String> {
+        let mut slots = 0;
+        for (line, input) in inputs.iter().enumerate() {
+            let report = self.net.replay(input).map_err(|e| {
+                format!(
+                    "the journal does not fit the chain at input {} ({}): {e}",
+                    line + 1,
+                    input.to_line().chars().take(60).collect::<String>()
+                )
+            })?;
+            if let (Some(report), Input::Step { seen_ms, .. }) = (report, input) {
+                self.absorb(&report, *seen_ms);
+                slots += 1;
+            }
+        }
+        // Accounts made during the replay get their names in the logs.
+        let named: Vec<(String, Address)> = self
+            .net
+            .accounts()
+            .into_iter()
+            .chain(self.net.wallets())
+            .collect();
+        for (name, address) in named {
+            self.name(address, &name);
+        }
+        Ok(slots)
+    }
+
+    /// Writes what happened since the last call to the journal, if there is
+    /// one. `sync` waits for the disk (done once per slot).
+    pub fn persist(&mut self, sync: bool) -> Result<(), String> {
+        let inputs = self.net.take_inputs();
+        match &mut self.store {
+            Some(store) if !inputs.is_empty() || sync => store.append(&inputs, sync),
+            _ => Ok(()),
+        }
+    }
+
+    /// Counts a played slot and keeps it for the pages.
+    fn absorb(&mut self, report: &SlotReport, seen_ms: u64) {
+        self.explorer.record(report, seen_ms);
         self.played += 1;
-        match report.result {
+        match &report.result {
             SlotResult::Finalized(_) => self.finalized += 1,
             SlotResult::Skipped { .. } => self.skipped += 1,
         }
-        let record = self.slot_json(&report);
+        let record = self.slot_json(report);
         if self.history.len() == HISTORY {
             self.history.pop_front();
         }
         self.history.push_back(record);
         self.version += 1;
-        let text = self.terminal.slot(&report);
-        self.outbox.push(text);
     }
 
     /// Takes the terminal text waiting to be printed.
     pub fn take_outbox(&mut self) -> Vec<String> {
         std::mem::take(&mut self.outbox)
+    }
+
+    /// The name the node was told for an address, if any.
+    pub fn name_of(&self, address: Address) -> Option<String> {
+        self.web.name_of(address)
     }
 
     /// Introduces a new account name to both logs.
@@ -124,8 +217,7 @@ impl Node {
     }
 
     pub fn banner(&self, config: &coven_chain::Config) -> String {
-        self.terminal
-            .banner(config, &self.net.accounts(), self.net.token())
+        self.terminal.banner(config, &self.net.accounts())
     }
 
     // ── One slot as JSON ────────────────────────────────────────────────
@@ -229,9 +321,14 @@ impl Node {
             .num("pace_ms", self.pace_ms)
             .num("slot", now)
             .str("network", self.net.network().name())
+            .flag("public", super::http::access().public)
+            .str(
+                "ipfs_gateway",
+                super::http::access().ipfs_gateway.as_deref().unwrap_or(""),
+            )
             .raw("coin", &self.coin_json())
             .raw("main_coin", &self.main_coin_json())
-            .raw("token", &self.token_json())
+            .raw("stats", &self.stats_json())
             .raw("params", &params_json(chain, now))
             .raw("seats", &self.seats_json(chain, now))
             .raw("chain", &self.chain_json(chain))
@@ -262,53 +359,6 @@ impl Node {
             .num("decimals", u64::from(SBBT_DECIMALS))
             .num("unit", SBBT_UNIT as u64)
             .finish()
-    }
-
-    fn token_json(&self) -> String {
-        let supply = self.token_query(Writer::new().byte(method::TOTAL_SUPPLY).finish());
-        Obj::new()
-            .str("name", NAME)
-            .str("symbol", SYMBOL)
-            .num("decimals", u64::from(DECIMALS))
-            .num("unit", TOKEN_UNIT as u64)
-            .str("address", &self.net.token().to_string())
-            .big("supply", supply)
-            .flag("paused", self.token_paused())
-            .finish()
-    }
-
-    /// Asks the token a question that returns one number (never changes anything).
-    fn token_query(&self, input: Vec<u8>) -> u128 {
-        let chain = self.net.chain();
-        chain
-            .spells
-            .dry_run(
-                self.net.token(),
-                Address::ZERO,
-                chain.next_slot(),
-                coven_chain::DEMO_GAS,
-                &input,
-            )
-            .ok()
-            .and_then(|outcome| outcome.result.ok())
-            .and_then(|bytes| Reader::new(&bytes).amount().ok())
-            .unwrap_or(0)
-    }
-
-    fn token_paused(&self) -> bool {
-        let chain = self.net.chain();
-        chain
-            .spells
-            .dry_run(
-                self.net.token(),
-                Address::ZERO,
-                chain.next_slot(),
-                coven_chain::DEMO_GAS,
-                &Writer::new().byte(method::PAUSED).finish(),
-            )
-            .ok()
-            .and_then(|outcome| outcome.result.ok())
-            .is_some_and(|bytes| bytes.first().is_some_and(|b| *b != 0))
     }
 
     fn chain_json(&self, chain: &Chain) -> String {
@@ -350,7 +400,6 @@ impl Node {
             .str("address", &address.to_string())
             .big("coins", chain.ledger.balance(address))
             .big("sabbat", chain.ledger.balance_of(Coin::Sabbat, address))
-            .big("tokens", self.net.token_balance(address))
             .num("nonce", chain.ledger.nonce(address))
     }
 
@@ -533,7 +582,6 @@ fn params_json(chain: &Chain, now: u64) -> String {
         .flag("faucet", rules.network.has_faucet())
         .big("faucet_coins", FAUCET_ESBT)
         .big("faucet_sabbat", FAUCET_SBBT)
-        .big("faucet_tokens", FAUCET_TOKENS)
         .num("faucet_cooldown", FAUCET_COOLDOWN_SLOTS)
         .finish()
 }

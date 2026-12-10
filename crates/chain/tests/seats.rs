@@ -396,11 +396,16 @@ fn a_seat_that_has_stopped_voting_no_longer_fills_the_circle() {
     for i in 0..MAX_SEATS {
         seats.open(Address::from_byte(i as u8 + 1), SEAT_BOND);
     }
-    // Asks to leave during the first moon, so it stops voting at slot 64.
+    // Asks to leave during the second moon, so it stops voting at the start of
+    // the third (slot 2 * SLOTS_PER_MOON).
     let leaver = Address::from_byte(1);
-    assert_eq!(seats.request_exit(leaver, 40).unwrap(), 2 * SLOTS_PER_MOON);
-    // At slot 32 it still votes, so the circle is full; at 64 there is a place,
-    // even though the bond is still locked and the account still holds a seat.
+    assert_eq!(
+        seats.request_exit(leaver, SLOTS_PER_MOON + 40).unwrap(),
+        2 * SLOTS_PER_MOON
+    );
+    // At one moon it still votes, so the circle is full; at two there is a
+    // place, even though the bond is still locked and the account still holds a
+    // seat.
     assert!(matches!(
         seats.check_join(SLOTS_PER_MOON),
         Err(Error::CircleFull(_))

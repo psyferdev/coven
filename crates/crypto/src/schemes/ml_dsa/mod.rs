@@ -7,7 +7,7 @@
 //! | Backend            | Notes                                                    |
 //! |--------------------|----------------------------------------------------------|
 //! | [`MlDsaFips204`]   | Pure Rust, simple, no SIMD.                              |
-//! | [`MlDsaLibcrux`]   | Formally verified; uses AVX2 on x86 (detected at runtime). |
+//! | [`MlDsaLibcrux`]   | Formally verified; AVX2 on x86 (detected at runtime), portable code elsewhere. |
 
 mod backend_fips204;
 mod backend_libcrux;

@@ -3,7 +3,7 @@
 //! when one fails, run `coven gather` and read the log.
 
 use coven_chain::{
-    Config, Devnet, SlotResult, TxKind, TxOutcome, FAUCET_ESBT, FAUCET_TAPS, REWARD_PER_SEAT,
+    Coin, Config, Devnet, SlotResult, TxKind, TxOutcome, FAUCET_ESBT, FAUCET_TAPS, REWARD_PER_SEAT,
     SEAT_BOND,
 };
 
@@ -126,7 +126,7 @@ fn announcements_are_accepted_on_chain() {
 }
 
 #[test]
-fn demo_tokens_move() {
+fn the_demo_traffic_moves_sabbat() {
     let (net, reports) = run(&steady(), 20);
     let ok = reports
         .iter()
@@ -135,10 +135,24 @@ fn demo_tokens_move() {
             _ => None,
         })
         .flat_map(|done| &done.txs)
-        .filter(|tx| matches!(tx.outcome, TxOutcome::Ok { .. }))
+        .filter(|tx| {
+            matches!(
+                tx.kind,
+                TxKind::Transfer {
+                    coin: Coin::Sabbat,
+                    ..
+                }
+            ) && matches!(tx.outcome, TxOutcome::Moved)
+        })
         .count();
-    assert!(ok > 5, "token transfers should succeed; saw {ok}");
-    assert!(net.chain().spells.contains(net.token()));
+    assert!(ok > 5, "Sabbat transfers should succeed; saw {ok}");
+    // A fresh devnet has only the chain's built-in spells (Spaces, Streams
+    // and Media); everything else arrives in Deploy transactions.
+    let spells: Vec<_> = net.chain().spells.list().into_iter().map(|s| s.0).collect();
+    assert_eq!(spells.len(), 3);
+    assert!(spells.contains(&coven_chain::spaces_address()));
+    assert!(spells.contains(&coven_chain::streams_address()));
+    assert!(spells.contains(&coven_chain::media_address()));
 }
 
 #[test]
@@ -180,19 +194,4 @@ fn bad_key_heights_are_refused() {
         };
         assert!(Devnet::new(&config).is_err(), "height {key_height}");
     }
-}
-
-#[test]
-fn token_balances_can_be_read() {
-    let (net, _) = run(&steady(), 20);
-    let total: u128 = net
-        .accounts()
-        .iter()
-        .map(|(_, address)| net.token_balance(*address))
-        .sum();
-    // The faucet holds its stock of tokens too. Transfers only move tokens
-    // around: nothing is created or lost.
-    let faucet = net.token_balance(net.address_of("faucet").unwrap());
-    assert_eq!(faucet, FAUCET_TAPS as u128 * coven_chain::FAUCET_TOKENS);
-    assert_eq!(total + faucet, 1_000_000 * coven_chain::TOKEN_UNIT);
 }

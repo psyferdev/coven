@@ -1,0 +1,30 @@
+# A tip jar spell, written with coven-sdk's #[spell] macro. Also the template
+# `coven spell new` starts from.
+#
+# Dev notes:
+# - Its OWN workspace (the empty [workspace] table below), like
+#   guests/managed-token: it builds for `wasm32-unknown-unknown`, the main
+#   workspace for your computer.
+# - Build:  coven spell build   (or: cargo build --release --target wasm32-unknown-unknown)
+#   The result is target/wasm32-unknown-unknown/release/tip_jar.wasm, with its
+#   ABI manifest inside (`coven spell abi tip_jar.wasm` prints it).
+[package]
+name = "tip-jar"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+coven-sdk = { path = "../../crates/sdk" }
+
+[workspace]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo" # keep the custom sections: the ABI lives in one

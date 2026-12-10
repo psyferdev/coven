@@ -11,10 +11,14 @@
 // - A signature is checked against our own public key before it is returned
 //   (the same habit as `coven seal`), so a bug here can never hand out a
 //   transaction the chain would refuse.
-// - Only transfers are built. A transfer is the one transaction whose
-//   meaning can be shown in full on a confirmation screen; a spell call
-//   carries opaque bytes, and signing something you cannot read is exactly
-//   what a wallet must not do.
+// - The Snap signs only transfers: a transfer is the one transaction whose
+//   meaning MetaMask can show in full. The browser wallet (crates/coven/web)
+//   also signs spell calls, but only calls it encoded itself from what the
+//   person typed (`spaceCreateInput` and friends), so its confirmation
+//   screen describes exactly what is signed. Never sign call bytes that came
+//   from somewhere else.
+// - The same file is bundled for the browser (`npm run build:web`, which
+//   writes crates/coven/web/vendor/coven-core.js).
 
 import { shake256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
@@ -29,6 +33,8 @@ const SIGN_CONTEXT = utf8ToBytes('pqchain/tx/v0');
 const ADDRESS_DOMAIN = 'coven/address/v0';
 /** `TX_DOMAIN` in crates/chain/src/settings.rs */
 const TX_DOMAIN = utf8ToBytes('coven/tx/v0');
+/** `TX_ID_DOMAIN` in crates/chain/src/settings.rs */
+const TX_ID_DOMAIN = 'coven/tx-id/v0';
 /** `ADDRESS_LEN` in crates/spells/src/types.rs */
 const ADDRESS_LEN = 20;
 /** `Network::id` in crates/chain/src/network.rs */
@@ -65,15 +71,25 @@ export function identityFromSeed(seed: Uint8Array): Identity {
 
 /** `address_of` in crates/chain/src/address.rs, over `shake` in hash.rs. */
 export function addressOf(publicKey: Uint8Array): string {
-  const hasher = shake256.create({ dkLen: ADDRESS_LEN });
-  const domain = utf8ToBytes(ADDRESS_DOMAIN);
+  return `0x${bytesToHex(shake(ADDRESS_DOMAIN, [Uint8Array.of(SCHEME_ID_ML_DSA), publicKey], ADDRESS_LEN))}`;
+}
+
+/** `shake` in crates/chain/src/hash.rs: domain length and label, then each part with a u32 length. */
+function shake(domainLabel: string, parts: Uint8Array[], length: number): Uint8Array {
+  const hasher = shake256.create({ dkLen: length });
+  const domain = utf8ToBytes(domainLabel);
   hasher.update(Uint8Array.of(domain.length));
   hasher.update(domain);
-  for (const part of [Uint8Array.of(SCHEME_ID_ML_DSA), publicKey]) {
+  for (const part of parts) {
     hasher.update(u32(part.length));
     hasher.update(part);
   }
-  return `0x${bytesToHex(hasher.digest())}`;
+  return hasher.digest();
+}
+
+/** `Tx::id` in crates/chain/src/tx.rs: what the explorer shows for a transaction. */
+export function txId(txHex: string): string {
+  return `0x${bytesToHex(shake(TX_ID_DOMAIN, [hexToBytes(txHex)], 32))}`;
 }
 
 // ── Amounts ─────────────────────────────────────────────────────────────
@@ -183,14 +199,82 @@ export function encodeTransferBody(request: TransferRequest): Uint8Array {
   );
 }
 
-/** `signed_bytes` in crates/chain/src/tx.rs: domain, network, nonce, body. */
-export function signedBytes(request: TransferRequest): Uint8Array {
+/** `Body::Call` in crates/chain/src/tx.rs: kind 1, spell, u64 gas limit, input with a u32 length. */
+export function encodeCallBody(spell: string, gasLimit: bigint, input: Uint8Array): Uint8Array {
+  checkAddress(spell, 'spell');
+  if (gasLimit < 0n || gasLimit > U64_MAX) throw new Error('the gas limit does not fit');
+  return concatBytes(Uint8Array.of(1), hexToBytes(spell.slice(2)), u64(gasLimit), u32(input.length), input);
+}
+
+/** `Body::Deploy` in crates/chain/src/tx.rs: kind 3, u64 salt, u64 gas limit, then the Wasm and the setup input, each with a u32 length. */
+export function encodeDeployBody(salt: bigint, gasLimit: bigint, wasm: Uint8Array, init: Uint8Array): Uint8Array {
+  if (salt < 0n || salt > U64_MAX || gasLimit < 0n || gasLimit > U64_MAX) throw new Error('salt or gas does not fit');
+  return concatBytes(Uint8Array.of(3), u64(salt), u64(gasLimit), u32(wasm.length), wasm, u32(init.length), init);
+}
+
+/** Coins carried by a call: which coin, how much (smallest unit). */
+export type CoinAmount = { coin: Coin; amount: bigint };
+
+/**
+ * `Body::CallWith` in crates/chain/src/tx.rs: kind 4, spell, u64 gas limit,
+ * a u8 count, then (coin id u8, amount u128) per coin in id order, then the
+ * input with a u32 length. With no coins it is a plain `Body::Call` (kind 1):
+ * every call has exactly one encoding.
+ */
+export function encodeCallWithBody(
+  spell: string,
+  gasLimit: bigint,
+  value: CoinAmount[],
+  input: Uint8Array,
+): Uint8Array {
+  const coins = value.filter((v) => v.amount > 0n).sort((a, b) => COINS[a.coin].id - COINS[b.coin].id);
+  if (coins.length === 0) return encodeCallBody(spell, gasLimit, input);
+  checkAddress(spell, 'spell');
+  if (gasLimit < 0n || gasLimit > U64_MAX) throw new Error('the gas limit does not fit');
+  coins.forEach((c, i) => {
+    if (i > 0 && coins[i - 1]?.coin === c.coin) throw new Error(`${COINS[c.coin].symbol} is named twice`);
+  });
+  const parts = coins.flatMap((c) => [Uint8Array.of(COINS[c.coin].id), u128(c.amount)]);
   return concatBytes(
-    TX_DOMAIN,
-    Uint8Array.of(NETWORKS[request.network]),
-    u64(request.nonce),
-    encodeTransferBody(request),
+    Uint8Array.of(4),
+    hexToBytes(spell.slice(2)),
+    u64(gasLimit),
+    Uint8Array.of(coins.length),
+    ...parts,
+    u32(input.length),
+    input,
   );
+}
+
+/** `SPELL_MESSAGE_DOMAIN` in crates/chain/src/spells.rs. */
+const SPELL_MESSAGE_DOMAIN = utf8ToBytes('coven/spell-message/v0\0');
+
+/**
+ * Signs `message` for a spell to check with `ctx.verify`, as
+ * `Wallet::sign_for_spell` does: the wire format over
+ * `SPELL_MESSAGE_DOMAIN || message`, so it can never pass as a transaction.
+ * Returns the signature in wire form, as hex.
+ */
+export function signSpellMessage(
+  identity: Identity,
+  message: Uint8Array,
+  options: { deterministic?: boolean } = {},
+): string {
+  const signed = concatBytes(SPELL_MESSAGE_DOMAIN, message);
+  const signature = ml_dsa44.sign(signed, identity.secretKey, {
+    context: SIGN_CONTEXT,
+    ...(options.deterministic ? { extraEntropy: false as const } : {}),
+  });
+  return bytesToHex(concatBytes(Uint8Array.of(SCHEME_ID_ML_DSA), identity.publicKey, signature));
+}
+
+/** `signed_bytes` in crates/chain/src/tx.rs: domain, network, nonce, body. */
+export function signedBytesOf(network: Network, nonce: bigint, body: Uint8Array): Uint8Array {
+  return concatBytes(TX_DOMAIN, Uint8Array.of(NETWORKS[network]), u64(nonce), body);
+}
+
+export function signedBytes(request: TransferRequest): Uint8Array {
+  return signedBytesOf(request.network, request.nonce, encodeTransferBody(request));
 }
 
 export type SignedTransfer = {
@@ -212,7 +296,24 @@ export function signTransfer(
   request: TransferRequest,
   options: { deterministic?: boolean } = {},
 ): SignedTransfer {
-  const message = signedBytes(request);
+  return signBody(identity, request.network, request.nonce, encodeTransferBody(request), options);
+}
+
+/**
+ * Signs any body (made by `encodeTransferBody` or `encodeCallBody`) and
+ * returns the whole transaction as `Tx::Signed(..).encode()` would:
+ * tag 0, nonce, body, then the signature in wire form
+ * `[scheme id][public key][signature]` with a length in front.
+ */
+export function signBody(
+  identity: Identity,
+  network: Network,
+  nonce: bigint,
+  body: Uint8Array,
+  options: { deterministic?: boolean } = {},
+): SignedTransfer {
+  if (nonce < 0n || nonce > U64_MAX) throw new Error('the transaction number does not fit');
+  const message = signedBytesOf(network, nonce, body);
   const signature = ml_dsa44.sign(message, identity.secretKey, {
     context: SIGN_CONTEXT,
     ...(options.deterministic ? { extraEntropy: false as const } : {}),
@@ -221,14 +322,129 @@ export function signTransfer(
     throw new Error('internal error: the signature did not verify');
   }
   const wire = concatBytes(Uint8Array.of(SCHEME_ID_ML_DSA), identity.publicKey, signature);
-  const tx = concatBytes(
-    Uint8Array.of(0),
-    u64(request.nonce),
-    encodeTransferBody(request),
-    u32(wire.length),
-    wire,
-  );
+  const tx = concatBytes(Uint8Array.of(0), u64(nonce), body, u32(wire.length), wire);
   return { tx: bytesToHex(tx), sender: identity.address };
+}
+
+// ── Spell call data (crates/spells/src/abi.rs: big endian) ─────────────
+/** Builds a spell's call data the way `abi::Writer` does. */
+export class SpellInput {
+  private parts: Uint8Array[] = [];
+
+  byte(value: number): this {
+    this.parts.push(Uint8Array.of(value));
+    return this;
+  }
+
+  /** A u64, 8 bytes big endian. */
+  number(value: bigint): this {
+    if (value < 0n || value > U64_MAX) throw new Error('the number does not fit');
+    const out = new Uint8Array(8);
+    new DataView(out.buffer).setBigUint64(0, value);
+    this.parts.push(out);
+    return this;
+  }
+
+  /** A 4-byte big-endian length, then the bytes. */
+  bytes(value: Uint8Array): this {
+    const length = new Uint8Array(4);
+    new DataView(length.buffer).setUint32(0, value.length);
+    this.parts.push(length, value);
+    return this;
+  }
+
+  address(value: string): this {
+    checkAddress(value, 'address');
+    this.parts.push(hexToBytes(value.slice(2)));
+    return this;
+  }
+
+  finish(): Uint8Array {
+    return concatBytes(...this.parts);
+  }
+}
+
+/** `space_method` in crates/spells/src/spaces.rs. Never renumber. */
+export const SPACE_METHOD = { create: 1, update: 2, set: 3 } as const;
+
+/** The Spaces spell's call data for making a space. */
+export function spaceCreateInput(name: string, html: string, js: string, css: string): Uint8Array {
+  return new SpellInput()
+    .byte(SPACE_METHOD.create)
+    .bytes(utf8ToBytes(name))
+    .bytes(utf8ToBytes(html))
+    .bytes(utf8ToBytes(js))
+    .bytes(utf8ToBytes(css))
+    .finish();
+}
+
+export function spaceUpdateInput(id: bigint, name: string, html: string, js: string, css: string): Uint8Array {
+  return new SpellInput()
+    .byte(SPACE_METHOD.update)
+    .number(id)
+    .bytes(utf8ToBytes(name))
+    .bytes(utf8ToBytes(html))
+    .bytes(utf8ToBytes(js))
+    .bytes(utf8ToBytes(css))
+    .finish();
+}
+
+export function spaceSetInput(id: bigint, key: string, value: string): Uint8Array {
+  return new SpellInput()
+    .byte(SPACE_METHOD.set)
+    .number(id)
+    .bytes(utf8ToBytes(key))
+    .bytes(utf8ToBytes(value))
+    .finish();
+}
+
+/** `stream_method` in crates/spells/src/streams.rs. Never renumber. */
+export const STREAM_METHOD = { name: 1, profile: 2, post: 3, like: 4, unlike: 5 } as const;
+
+/** Take a name, for good (3 to 20 of a-z, 0-9, _; starts with a letter). */
+export function streamNameInput(name: string): Uint8Array {
+  return new SpellInput().byte(STREAM_METHOD.name).bytes(utf8ToBytes(name)).finish();
+}
+
+export function streamProfileInput(display: string, bio: string, link: string, avatar: string): Uint8Array {
+  return new SpellInput()
+    .byte(STREAM_METHOD.profile)
+    .bytes(utf8ToBytes(display))
+    .bytes(utf8ToBytes(bio))
+    .bytes(utf8ToBytes(link))
+    .bytes(utf8ToBytes(avatar))
+    .finish();
+}
+
+/** A post; `replyTo` is 0n for a new thread. */
+export function streamPostInput(text: string, replyTo: bigint, media: string): Uint8Array {
+  return new SpellInput()
+    .byte(STREAM_METHOD.post)
+    .bytes(utf8ToBytes(text))
+    .number(replyTo)
+    .bytes(utf8ToBytes(media))
+    .finish();
+}
+
+export function streamLikeInput(id: bigint, like: boolean): Uint8Array {
+  return new SpellInput().byte(like ? STREAM_METHOD.like : STREAM_METHOD.unlike).number(id).finish();
+}
+
+/** `media_method` in crates/spells/src/media.rs. Never renumber. */
+export const MEDIA_METHOD = { add: 1 } as const;
+/** How every Coven media CID starts: v1, raw, sha2-256, 32 bytes. */
+export const MEDIA_CID_PREFIX = Uint8Array.of(0x01, 0x55, 0x12, 0x20);
+
+/** Pay for a file: its 36-byte CID, its size, and its type (`image/webp`). */
+export function mediaAddInput(cid: Uint8Array, size: bigint, type: string): Uint8Array {
+  if (cid.length !== 36 || !MEDIA_CID_PREFIX.every((b, i) => cid[i] === b)) {
+    throw new Error('a media CID is 36 bytes: 01 55 12 20 and a SHA-256');
+  }
+  return new SpellInput().byte(MEDIA_METHOD.add).bytes(cid).number(size).bytes(utf8ToBytes(type)).finish();
+}
+
+function checkAddress(value: string, what: string): void {
+  if (!/^0x[0-9a-f]{40}$/.test(value)) throw new Error(`the ${what} must be 0x and 40 lowercase hex digits`);
 }
 
 // ── Little-endian integers (`Put` in crates/chain/src/codec.rs) ─────────

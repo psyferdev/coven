@@ -24,3 +24,21 @@ pub const EVENT: u64 = 40;
 
 /// Gas given to `State::view` calls (read-only queries).
 pub const VIEW_LIMIT: u64 = 1_000_000;
+
+// ── Calls, value and the world outside a spell (see `world.rs`) ─────────
+/// Calling another spell, before the gas it is given.
+pub const CALL: u64 = 700;
+/// Each coin attached to a call or sent with `transfer`.
+pub const VALUE: u64 = 300;
+/// Moving coins out of a spell (`transfer`).
+pub const TRANSFER: u64 = 500;
+/// Looking up a balance, or what code a spell runs.
+pub const BALANCE: u64 = 40;
+/// Deploying a copy of code already on the chain, before its setup call.
+pub const DEPLOY: u64 = 20_000;
+/// Hashing: a start price...
+pub const HASH: u64 = 30;
+/// ...plus this much per 32 bytes hashed.
+pub const HASH_PER_WORD: u64 = 6;
+/// Checking one post-quantum signature (ML-DSA). It is real work.
+pub const VERIFY: u64 = 50_000;

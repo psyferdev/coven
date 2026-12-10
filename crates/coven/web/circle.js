@@ -13,6 +13,7 @@
 import { h, svg, fill } from "./dom.js";
 import { group, plural, tokens } from "./format.js";
 import { moonIcon } from "./moon-icon.js";
+import { mountStats } from "./stats.js";
 
 export const title = "The circle";
 
@@ -34,6 +35,7 @@ const BOOK_LENGTH = 14;
 let parts = null;
 let seatKey = "";
 let animated = -1;
+let updateStats = null;
 
 export function mount(root) {
   const seats = svg("g");
@@ -50,7 +52,10 @@ export function mount(root) {
     votes, seal, seats, hubMoon, hubSlot, hubNote,
   );
   const book = h("ol", { class: "book" });
+  const strip = h("div", { class: "strip" });
+  updateStats = mountStats(strip, { compact: true });
   root.append(
+    strip,
     h("div", { class: "cols two" },
       h("div", { class: "circle-wrap" }, picture),
       h("section", { class: "sec" }, h("header", {}, h("h2", {}, "The book"), h("p", {}, "latest slots first")), book)),
@@ -59,6 +64,7 @@ export function mount(root) {
 }
 
 export function update(state, ctx) {
+  updateStats(state);
   const last = state.slots[state.slots.length - 1];
   drawSeats(state, ctx, last);
   drawHub(state);

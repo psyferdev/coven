@@ -243,14 +243,13 @@ fn a_closed_pipe_ends_the_run_quietly() {
 
 #[test]
 fn the_log_marks_each_phase_of_the_moon() {
-    let text = stdout(&gather(&["--slots", "40", "--steady"]));
-    // 32 slots to a moon: new at 0, full at 16, and moon 2 begins at 32.
+    // 333 slots to a phase, 2,664 to a moon: new at 0, full at 1,332, and moon
+    // 2 begins at 2,664. Slots 0..2,700 hold all 8 phases of moon 1 and the
+    // new moon that starts moon 2.
+    let text = stdout(&gather(&["--slots", "2700", "--steady"]));
     assert!(text.contains("moon 1 begins"), "{text}");
     assert!(text.contains("full moon"), "{text}");
     assert!(text.contains("moon 2 begins"), "{text}");
     let marks = text.lines().filter(|l| l.contains("MOON")).count();
-    assert_eq!(
-        marks, 10,
-        "8 phases in moon 1, then slots 32 and 36 of moon 2"
-    );
+    assert_eq!(marks, 9, "8 phases in moon 1, then the new moon of moon 2");
 }

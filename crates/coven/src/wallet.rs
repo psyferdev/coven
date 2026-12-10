@@ -172,13 +172,15 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn load(options: &Options) -> Result<Wallet> {
+    load_wallet(&options.name)
+}
+
+/// The wallet called `name` from `$COVEN_HOME/wallets` (`coven spell` too).
+pub(crate) fn load_wallet(name: &str) -> Result<Wallet> {
     let home = Home::locate()?;
-    let file = home.wallet_dir(&options.name)?.join(SEED_FILE);
+    let file = home.wallet_dir(name)?.join(SEED_FILE);
     let bytes = fs::read(&file).map_err(|_| {
-        format!(
-            "no wallet called `{}`; make one with `coven wallet new --name {}`",
-            options.name, options.name
-        )
+        format!("no wallet called `{name}`; make one with `coven wallet new --name {name}`")
     })?;
     let seed: [u8; SEED_LEN] = bytes.try_into().map_err(|_| {
         format!(
@@ -186,7 +188,7 @@ fn load(options: &Options) -> Result<Wallet> {
             file.display()
         )
     })?;
-    Ok(Wallet::new(&options.name, &seed)?)
+    Ok(Wallet::new(name, &seed)?)
 }
 
 fn list() -> Result<()> {
@@ -262,7 +264,7 @@ fn ask(node: &str, method: &str, target: &str, body: &[u8]) -> Result<(u16, Stri
 }
 
 /// Asks, and turns a refusal into its own explanation.
-fn ask_ok(node: &str, method: &str, target: &str, body: &[u8]) -> Result<String> {
+pub(crate) fn ask_ok(node: &str, method: &str, target: &str, body: &[u8]) -> Result<String> {
     let (status, text) = ask(node, method, target, body)?;
     if status == 200 {
         return Ok(text);
@@ -274,7 +276,7 @@ fn ask_ok(node: &str, method: &str, target: &str, body: &[u8]) -> Result<String>
 
 /// The value of `"key":` in the node's flat JSON, as text. Enough for the
 /// few answers a wallet needs; nothing here parses arbitrary JSON.
-fn field(json: &str, key: &str) -> Option<String> {
+pub(crate) fn field(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\":");
     let rest = &json[json.find(&needle)? + needle.len()..];
     if let Some(quoted) = rest.strip_prefix('"') {
@@ -294,27 +296,27 @@ fn field(json: &str, key: &str) -> Option<String> {
 }
 
 /// What the node says about an address (or a name it knows).
-struct Account {
-    network: String,
-    address: String,
-    esbat: u128,
-    sabbat: u128,
-    nonce: u64,
+pub(crate) struct Account {
+    pub(crate) network: String,
+    pub(crate) address: String,
+    pub(crate) esbat: u128,
+    pub(crate) sabbat: u128,
+    pub(crate) nonce: u64,
 }
 
 fn account(options: &Options, who: &str) -> Result<Account> {
+    account_at(&options.node, who)
+}
+
+/// What the node at `node` says about an address or a name.
+pub(crate) fn account_at(node: &str, who: &str) -> Result<Account> {
     let safe = who
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !safe {
         return Err(format!("`{who}` is not an address or a name").into());
     }
-    let text = ask_ok(
-        &options.node,
-        "GET",
-        &format!("/api/account?address={who}"),
-        &[],
-    )?;
+    let text = ask_ok(node, "GET", &format!("/api/account?address={who}"), &[])?;
     let number = |key: &str| -> Result<u128> {
         field(&text, key)
             .and_then(|v| v.parse().ok())

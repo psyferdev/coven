@@ -36,9 +36,10 @@
 use crate::address::address_of_wire;
 use crate::codec::{Put, Reader};
 use crate::error::{Error, Result};
+use crate::hash::{shake, Hash};
 use crate::ledger::Coin;
 use crate::network::Network;
-use crate::settings::TX_DOMAIN;
+use crate::settings::{TX_DOMAIN, TX_ID_DOMAIN};
 use coven_spells::{Address, Amount};
 use pq_crypto::{wire, Scheme, Signer};
 
@@ -58,6 +59,15 @@ pub enum Body {
     },
     /// Gives up the sender's seat at the next new moon (see `seats.rs`).
     Leave,
+    /// A call that carries coins: `value` moves from the sender to the spell
+    /// before it runs (and back, if the call fails). A call without coins is
+    /// always a plain `Call`, so every call has exactly one encoding.
+    CallWith {
+        spell: Address,
+        gas_limit: u64,
+        value: Vec<(Coin, Amount)>,
+        input: Vec<u8>,
+    },
     /// Puts a Wasm spell on the chain. It lands at an address decided by the
     /// sender, `salt` and the code (`spell_address`), and `init` is its setup
     /// call. Change `salt` to deploy the same code again.
@@ -87,6 +97,22 @@ impl Body {
                 .u64(*gas_limit)
                 .bytes(input),
             Self::Leave => Put::new().byte(2),
+            Self::CallWith {
+                spell,
+                gas_limit,
+                value,
+                input,
+            } => {
+                let mut put = Put::new()
+                    .byte(4)
+                    .address(*spell)
+                    .u64(*gas_limit)
+                    .byte(value.len() as u8);
+                for (coin, amount) in value {
+                    put = put.byte(coin.id()).u128(*amount);
+                }
+                put.bytes(input)
+            }
             Self::Deploy {
                 salt,
                 gas_limit,
@@ -122,8 +148,42 @@ impl Body {
                 wasm: reader.bytes("spell code")?,
                 init: reader.bytes("setup call")?,
             },
+            4 => {
+                let spell = reader.address("spell address")?;
+                let gas_limit = reader.u64("gas limit")?;
+                let count = usize::from(reader.byte("number of coins")?);
+                if count == 0 || count > coven_spells::MAX_VALUE_ITEMS {
+                    return Err(Error::Malformed("number of coins"));
+                }
+                let mut value: Vec<(Coin, Amount)> = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let coin =
+                        Coin::from_id(reader.byte("coin")?).ok_or(Error::Malformed("coin"))?;
+                    // One entry per coin, in id order: one encoding per call.
+                    if value.last().is_some_and(|(last, _)| last.id() >= coin.id()) {
+                        return Err(Error::Malformed("coins out of order"));
+                    }
+                    value.push((coin, reader.u128("amount")?));
+                }
+                Self::CallWith {
+                    spell,
+                    gas_limit,
+                    value,
+                    input: reader.bytes("call input")?,
+                }
+            }
             _ => return Err(Error::Malformed("transaction kind")),
         })
+    }
+
+    /// The gas this transaction asks for (what counts against a block).
+    pub fn gas_asked(&self) -> u64 {
+        match self {
+            Self::Call { gas_limit, .. }
+            | Self::CallWith { gas_limit, .. }
+            | Self::Deploy { gas_limit, .. } => (*gas_limit).min(crate::settings::MAX_TX_GAS),
+            Self::Transfer { .. } | Self::Leave => 0,
+        }
     }
 }
 
@@ -195,6 +255,13 @@ impl Tx {
             Self::Announce(bytes) => Put::new().byte(1).bytes(bytes),
         }
         .finish()
+    }
+
+    /// The transaction's id: a hash of its encoded bytes, so it names exactly
+    /// these bytes (the signature included). Block explorers look
+    /// transactions up by it. It is not the thing that is signed.
+    pub fn id(&self) -> Hash {
+        shake(TX_ID_DOMAIN, &[&self.encode()])
     }
 
     /// Reads one transaction from exactly `bytes` (the same bytes `encode`

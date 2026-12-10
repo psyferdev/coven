@@ -1,5 +1,5 @@
-//! Deploying a spell by transaction, and running the whole devnet on the
-//! Wasm build of the demo token.
+//! Deploying a spell by transaction, and calling a real compiled Wasm spell
+//! through the whole transaction path.
 //!
 //! Dev notes:
 //! - The first four tests use tiny hand-written spells (WAT), so they run on
@@ -11,8 +11,9 @@
 
 use coven_chain::{
     spell_address, wasm_code_hash, Body, Config, Devnet, SlotResult, TxKind, TxOutcome, TxReport,
+    MAX_TX_GAS,
 };
-use coven_spells::Address;
+use coven_spells::{method, Reader, Writer};
 use std::io::Write;
 use std::path::Path;
 
@@ -146,7 +147,7 @@ fn a_setup_call_that_fails_registers_nothing_but_still_costs_gas() {
     assert_eq!(net.chain().spells.len(), before);
 }
 
-// ── The demo token as real Wasm ─────────────────────────────────────────
+// ── A real compiled spell ─────────────────────────────────────────
 
 /// The compiled guest, or `None` (after saying so) if there isn't one.
 fn guest_wasm() -> Option<Vec<u8>> {
@@ -173,54 +174,69 @@ fn guest_wasm() -> Option<Vec<u8>> {
 }
 
 #[test]
-fn a_devnet_running_the_wasm_token_matches_one_running_it_natively() {
+fn the_compiled_token_guest_deploys_and_runs_through_transactions() {
     let Some(wasm) = guest_wasm() else { return };
-    let traffic = Config {
-        traffic: true,
-        ..steady()
+    let mut net = Devnet::new(&steady()).unwrap();
+    let alice = net.address_of("alice").unwrap();
+    let bob = net.address_of("bob").unwrap();
+
+    // Deploy the real guest, handing all 1,000 of its tokens to alice.
+    let init = Writer::new()
+        .byte(method::DEPLOY)
+        .address(alice)
+        .amount(1_000)
+        .finish();
+    let body = Body::Deploy {
+        salt: 0,
+        gas_limit: MAX_TX_GAS,
+        wasm,
+        init,
     };
-    let mut native = Devnet::new(&traffic).unwrap();
-    let mut on_wasm = Devnet::new(&Config {
-        token_wasm: Some(wasm),
-        ..traffic
-    })
+    net.submit_as("alice", body).unwrap();
+    let TxOutcome::Deployed { spell, .. } = play_until_deployed(&mut net).outcome else {
+        panic!("the compiled guest did not deploy");
+    };
+    assert!(net.chain().spells.is_wasm(spell));
+
+    // Call it like anyone would: alice sends 25 tokens to bob.
+    let input = Writer::new()
+        .byte(method::TRANSFER)
+        .address(bob)
+        .amount(25)
+        .finish();
+    net.submit_as(
+        "alice",
+        Body::Call {
+            spell,
+            gas_limit: 200_000,
+            input,
+        },
+    )
     .unwrap();
-
-    let mut gas = (0u64, 0u64);
-    let mut ok_txs = 0;
-    for _ in 0..24 {
-        let (a, b) = (native.step(), on_wasm.step());
-        let (SlotResult::Finalized(a), SlotResult::Finalized(b)) = (a.result, b.result) else {
-            panic!("both devnets should finalize every slot");
-        };
-        // Same transactions, same results (gas is the one thing that differs).
-        assert_eq!(a.txs.len(), b.txs.len());
-        for (x, y) in a.txs.iter().zip(&b.txs) {
-            // The two token builds have different code, so different addresses.
-            assert_eq!(
-                std::mem::discriminant(&x.kind),
-                std::mem::discriminant(&y.kind),
-                "{:?} vs {:?}",
-                x.kind,
-                y.kind
-            );
-            assert_eq!(
-                matches!(x.outcome, TxOutcome::Ok { .. } | TxOutcome::Moved),
-                matches!(y.outcome, TxOutcome::Ok { .. } | TxOutcome::Moved),
-                "{:?} vs {:?}",
-                x.outcome,
-                y.outcome
-            );
-            ok_txs += usize::from(matches!(y.outcome, TxOutcome::Ok { .. }));
+    let mut called = None;
+    for _ in 0..12 {
+        if let SlotResult::Finalized(done) = net.step().result {
+            called = done
+                .txs
+                .into_iter()
+                .find(|tx| matches!(tx.kind, TxKind::Call { .. }));
+            if called.is_some() {
+                break;
+            }
         }
-        gas.0 += a.gas_used;
-        gas.1 += b.gas_used;
     }
-    assert!(ok_txs > 0, "the Wasm token ran some calls");
-    assert!(gas.1 > gas.0, "Wasm pays for its instructions too");
+    let called = called.expect("the call made it into a block");
+    assert!(matches!(called.outcome, TxOutcome::Ok { .. }), "{called:?}");
 
-    let holders: Vec<Address> = native.accounts().iter().map(|(_, a)| *a).collect();
-    for who in holders {
-        assert_eq!(native.token_balance(who), on_wasm.token_balance(who));
-    }
+    let balance = |who| {
+        let input = Writer::new().byte(method::BALANCE_OF).address(who).finish();
+        let outcome = net
+            .chain()
+            .spells
+            .dry_run(spell, who, net.chain().next_slot(), 200_000, &input)
+            .unwrap();
+        Reader::new(&outcome.result.unwrap()).amount().unwrap()
+    };
+    assert_eq!(balance(bob), 25);
+    assert_eq!(balance(alice), 975);
 }

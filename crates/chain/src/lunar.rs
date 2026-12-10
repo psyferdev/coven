@@ -20,15 +20,14 @@
 //! - Nothing in here uses floating point.
 
 use crate::settings::SLOTS_PER_MOON;
+pub use crate::settings::SLOTS_PER_PHASE;
 
 /// Phases in one moon.
 pub const PHASES: u64 = 8;
-/// Slots each phase lasts.
-pub const SLOTS_PER_PHASE: u64 = SLOTS_PER_MOON / PHASES;
 
 const _: () = assert!(
-    SLOTS_PER_MOON > 0 && SLOTS_PER_MOON.is_multiple_of(PHASES),
-    "SLOTS_PER_MOON must be a multiple of 8"
+    SLOTS_PER_PHASE > 0 && SLOTS_PER_MOON == PHASES * SLOTS_PER_PHASE,
+    "a moon is eight phases of SLOTS_PER_PHASE"
 );
 
 /// The eight phases, in order. The discriminant is the phase's place in the moon.

@@ -71,6 +71,47 @@ pub enum Error {
     Reverted {
         code: u8,
     },
+
+    // ── Spaces ──────────────────────────────────────────────────────────
+    /// There is no space with that number.
+    NoSuchSpace,
+    /// A space's files add up to more than `MAX_SPACE_BYTES`, or one is empty
+    /// that must not be.
+    SpaceTooLarge,
+
+    // ── Streams ─────────────────────────────────────────────────────────
+    /// Someone already has that name.
+    NameTaken,
+    /// This account already has a name, and names are for good.
+    AlreadyNamed,
+    /// There is no post with that number.
+    NoSuchPost,
+
+    // ── Media ───────────────────────────────────────────────────────────
+    /// That file is already on the chain: use the CID that is there.
+    MediaExists,
+
+    // ── Spells calling spells (see `world.rs`) ──────────────────────────
+    /// There is no spell at that address.
+    NoSuchSpell,
+    /// That spell is already running further up this call, and has not
+    /// said it may be called again (`allow_reentry`).
+    Reentrant,
+    /// Calls went more than `MAX_CALL_DEPTH` deep.
+    CallTooDeep,
+    /// A read-only call (`view_call`) tried to write, emit or move coins.
+    ReadOnly,
+    /// No coin or asset with that id.
+    UnknownAsset,
+    /// No code with that hash is on the chain to make a copy of.
+    NoSuchCode,
+    /// A spell already lives at the address a deploy would use.
+    SpellExists,
+    /// This chain cannot do that here (hashing or signature checks outside a
+    /// chain, for example in a bare `State` test).
+    Unsupported,
+    /// Coins were sent to a method that does not take them.
+    NotPayable,
 }
 
 impl Error {
@@ -93,6 +134,21 @@ impl Error {
             Self::ValueTooLarge => 14,
             Self::Trap => 15,
             Self::Reverted { .. } => 16,
+            Self::NoSuchSpace => 17,
+            Self::SpaceTooLarge => 18,
+            Self::NameTaken => 19,
+            Self::AlreadyNamed => 20,
+            Self::NoSuchPost => 21,
+            Self::MediaExists => 22,
+            Self::NoSuchSpell => 23,
+            Self::Reentrant => 24,
+            Self::CallTooDeep => 25,
+            Self::ReadOnly => 26,
+            Self::UnknownAsset => 27,
+            Self::NoSuchCode => 28,
+            Self::SpellExists => 29,
+            Self::Unsupported => 30,
+            Self::NotPayable => 31,
         }
     }
 
@@ -115,6 +171,21 @@ impl Error {
             14 => "value too large",
             15 => "trap",
             16 => "reverted",
+            17 => "no such space",
+            18 => "space too large",
+            19 => "name taken",
+            20 => "already named",
+            21 => "no such post",
+            22 => "media exists",
+            23 => "no such spell",
+            24 => "reentrant call",
+            25 => "calls too deep",
+            26 => "read-only call",
+            27 => "unknown asset",
+            28 => "no such code",
+            29 => "spell exists",
+            30 => "unsupported",
+            31 => "not payable",
             _ => "unknown error",
         }
     }

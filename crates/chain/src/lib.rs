@@ -46,6 +46,7 @@ mod error;
 mod fees;
 mod genesis;
 mod hash;
+pub mod journal;
 mod ledger;
 mod lunar;
 mod network;
@@ -63,15 +64,17 @@ pub use address::{address_of, address_of_wire, native_code_hash, spell_address, 
 pub use announce::{build as build_announcement, verify as verify_announcement, Verified};
 pub use block::{vote_message, Block, Vote};
 pub use chain::Chain;
+pub use chain::{block_gas, tx_gas};
 pub use devnet::{
     Config, Devnet, DEMO_GAS, FAUCET_COOLDOWN_SLOTS, FAUCET_ESBT, FAUCET_FEE_ALLOWANCE,
-    FAUCET_NAME, FAUCET_SBBT, FAUCET_TAPS, FAUCET_TOKENS, FLAKY_EVERY, MAX_KEY_HEIGHT, MAX_MEMPOOL,
-    MAX_WALLETS, MIN_KEY_HEIGHT, NAMES, TESTNET_VALIDATOR_SBBT, TOKEN_UNIT,
+    FAUCET_NAME, FAUCET_SBBT, FAUCET_TAPS, FLAKY_EVERY, MAX_KEY_HEIGHT, MAX_MEMPOOL, MAX_WALLETS,
+    MIN_KEY_HEIGHT, NAMES, TESTNET_VALIDATOR_SBBT,
 };
 pub use error::{Error, Result};
 pub use fees::{cap as fee_cap, due as fee_due, FEE_POOL};
 pub use genesis::{Allocation, Genesis};
 pub use hash::{shake, short, Hash};
+pub use journal::Input;
 pub use ledger::{Coin, Ledger};
 pub use lunar::{Moon, Phase, PHASES, SLOTS_PER_PHASE};
 pub use network::{Network, Params};
@@ -81,7 +84,10 @@ pub use report::{
 pub use rewards::{split, Utility};
 pub use seats::{is_new_moon, next_new_moon, Seat, Seats};
 pub use settings::*;
-pub use spells::{Deployed, NativeEntry, Registry};
+pub use spells::{
+    media_address, spaces_address, streams_address, Deployed, NativeEntry, Registry, World,
+    SPELL_MESSAGE_DOMAIN,
+};
 pub use tx::{Body, SignedTx, Tx};
 pub use validator::{Action, Behavior, Validator, ROTATE_WHEN_LEFT};
 pub use votekeys::{Accepted, VoteKeys};

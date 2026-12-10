@@ -21,6 +21,8 @@
 // - Amounts go to the Snap the way a person writes them (`0.25`), and the
 //   Snap parses them itself, so the approval screen and the signature agree.
 
+import { url } from "./endpoint.js";
+
 const DEFAULT_SNAP_ID = "local:http://localhost:8081";
 const KEY = "covenSnapId";
 
@@ -61,7 +63,7 @@ export async function connectedAddress() {
 }
 
 async function getJson(path) {
-  const response = await fetch(path);
+  const response = await fetch(url(path));
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.ok === false) throw new Error(body.error || `The node answered ${response.status}`);
   return body;
@@ -83,7 +85,7 @@ export async function send({ address, to, coin, amount }) {
     to,
     amount,
   });
-  const response = await fetch("/api/submit", { method: "POST", body: signed.tx });
+  const response = await fetch(url("/api/submit"), { method: "POST", body: signed.tx });
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.ok === false) throw new Error(body.error || `The node answered ${response.status}`);
   return body;
@@ -91,7 +93,7 @@ export async function send({ address, to, coin, amount }) {
 
 /** The testnet faucet, for any address. */
 export async function faucet(address) {
-  const response = await fetch(`/api/faucet?to=${encodeURIComponent(address)}`, { method: "POST" });
+  const response = await fetch(url(`/api/faucet?to=${encodeURIComponent(address)}`), { method: "POST" });
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.ok === false) throw new Error(body.error || `The node answered ${response.status}`);
   return body;

@@ -53,7 +53,9 @@ pub fn cap(body: &Body) -> u128 {
     match body {
         Body::Leave => 0,
         Body::Transfer { .. } => FEE_BASE,
-        Body::Call { gas_limit, .. } => FEE_BASE + gas(clamp(*gas_limit)),
+        Body::Call { gas_limit, .. } | Body::CallWith { gas_limit, .. } => {
+            FEE_BASE + gas(clamp(*gas_limit))
+        }
         Body::Deploy {
             gas_limit, wasm, ..
         } => FEE_BASE + gas(clamp(*gas_limit)) + code(wasm.len()),
@@ -67,7 +69,7 @@ pub fn due(body: &Body, gas_used: u64) -> u128 {
     let fee = match body {
         Body::Leave => 0,
         Body::Transfer { .. } => FEE_BASE,
-        Body::Call { .. } => FEE_BASE + gas(gas_used),
+        Body::Call { .. } | Body::CallWith { .. } => FEE_BASE + gas(gas_used),
         Body::Deploy { wasm, .. } => FEE_BASE + gas(gas_used) + code(wasm.len()),
     };
     fee.min(most)

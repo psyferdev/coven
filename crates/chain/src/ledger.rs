@@ -54,6 +54,16 @@ impl Coin {
         }
     }
 
+    /// The spells' name for this coin (`coven_spells::Asset`).
+    pub const fn asset(self) -> coven_spells::Asset {
+        coven_spells::Asset(self.id() as u64)
+    }
+
+    /// The coin a spell means by `asset`, if it is one of the chain's own.
+    pub fn from_asset(asset: coven_spells::Asset) -> Option<Self> {
+        u8::try_from(asset.0).ok().and_then(Self::from_id)
+    }
+
     /// `ESBT` or `SBBT`.
     pub const fn symbol(self) -> &'static str {
         match self {
@@ -120,6 +130,19 @@ impl Ledger {
             Coin::Esbat => self.esbat_issued,
             Coin::Sabbat => self.sabbat_issued,
         }
+    }
+
+    /// Every account that holds some of `coin`, richest first (ties by
+    /// address, so the order is the same everywhere).
+    pub fn holders(&self, coin: Coin) -> Vec<(Address, u128)> {
+        let mut all: Vec<(Address, u128)> = self
+            .accounts
+            .iter()
+            .map(|(who, account)| (*who, account.get(coin)))
+            .filter(|(_, amount)| *amount > 0)
+            .collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        all
     }
 
     /// Number of accounts with any state.
@@ -208,6 +231,15 @@ impl Ledger {
         *target.slot(coin) += amount;
         self.put(to, target);
         Ok(())
+    }
+
+    /// Sets a balance a finished transaction's journal arrived at. Only for
+    /// applying a journal (`spells.rs`): the journal moves coins and never
+    /// makes any, so the totals stay what they were.
+    pub(crate) fn set_coin(&mut self, coin: Coin, who: Address, amount: u128) {
+        let mut account = self.get(who);
+        *account.slot(coin) = amount;
+        self.put(who, account);
     }
 
     /// Checks `nonce` is the account's next one and moves it on.

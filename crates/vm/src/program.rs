@@ -203,8 +203,10 @@ impl Program {
         state.dry_run(caller, slot, gas_limit, |ctx| self.run(ctx, input))
     }
 
-    /// One call: a fresh instance, run once, then thrown away.
-    fn run(&self, ctx: &mut Context<'_>, input: &[u8]) -> Result<Vec<u8>, Error> {
+    /// One call: a fresh instance, run once, then thrown away. The chain
+    /// calls this with a `Context` from a transaction's journal, so the
+    /// spell can call other spells, move coins and so on.
+    pub fn run(&self, ctx: &mut Context<'_>, input: &[u8]) -> Result<Vec<u8>, Error> {
         if input.len() > MAX_INPUT_LEN {
             return Err(Error::BadInput);
         }
@@ -219,6 +221,7 @@ impl Program {
             ctx,
             input,
             output: Vec::new(),
+            returned: Vec::new(),
             limits,
         };
         let mut store = Store::new(&self.engine, host);

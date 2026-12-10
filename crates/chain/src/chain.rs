@@ -42,8 +42,8 @@ use crate::report::{Finalized, Released, Reward, TxKind, TxOutcome, TxReport};
 use crate::rewards::{self, Utility};
 use crate::seats::Seats;
 use crate::settings::{
-    MAINNET_SBBT_SUPPLY, MAX_SEATS, MAX_TXS_PER_BLOCK, MAX_TX_GAS, MIN_SEATS, POINTS_PER_TX,
-    POINTS_PROPOSE, POINTS_VOTE, QUORUM_DEN, QUORUM_NUM,
+    BLOCK_GAS_LIMIT, MAINNET_SBBT_SUPPLY, MAX_SEATS, MAX_TXS_PER_BLOCK, MAX_TX_GAS, MIN_SEATS,
+    POINTS_PER_TX, POINTS_PROPOSE, POINTS_VOTE, QUORUM_DEN, QUORUM_NUM,
 };
 use crate::spells::Registry;
 use crate::tx::{Body, SignedTx, Tx};
@@ -119,7 +119,7 @@ impl Chain {
         }
         Ok(Self {
             ledger,
-            spells: Registry::default(),
+            spells: Registry::with_built_ins()?,
             votekeys,
             seats,
             vm: Vm::default(),
@@ -217,12 +217,26 @@ impl Chain {
         }
     }
 
-    /// The sender must hold the most the transaction can cost, in Sabbat.
+    /// The sender must hold the most the transaction can cost, in Sabbat,
+    /// plus any coins it sends to a spell.
     fn check_fee(&self, sender: Address, body: &Body) -> Result<()> {
-        let need = fees::cap(body);
+        let fee = fees::cap(body);
         let have = self.ledger.balance_of(Coin::Sabbat, sender);
-        if have < need {
-            return Err(Error::CannotPayFee { have, need });
+        if have < fee {
+            return Err(Error::CannotPayFee { have, need: fee });
+        }
+        if let Body::CallWith { value, .. } = body {
+            for (coin, amount) in value {
+                let have = self.ledger.balance_of(*coin, sender);
+                let need = if *coin == Coin::Sabbat {
+                    amount.saturating_add(fee)
+                } else {
+                    *amount
+                };
+                if have < need {
+                    return Err(Error::InsufficientFunds { have, need });
+                }
+            }
         }
         Ok(())
     }
@@ -245,25 +259,7 @@ impl Chain {
     /// transactions, and pays the validators. Nothing changes if it fails.
     pub fn finalize(&mut self, block: &Block, votes: &[Vote]) -> Result<Finalized> {
         let slot = block.slot;
-        if slot != self.next_slot {
-            return Err(Error::WrongSlot {
-                expected: self.next_slot,
-                got: slot,
-            });
-        }
-        if block.parent != self.head {
-            return Err(Error::WrongParent);
-        }
-        let leader = self
-            .leader(slot)
-            .ok_or(Error::NoQuorum { have: 0, need: 1 })?;
-        if block.proposer != leader {
-            return Err(Error::WrongProposer {
-                slot,
-                expected: leader,
-                got: block.proposer,
-            });
-        }
+        self.check_place(block)?;
 
         // Count only votes that check out: right block, a validator, once each,
         // and a real signature from that validator's vote key for this slot.
@@ -295,6 +291,73 @@ impl Chain {
                 bad_votes += 1;
             }
         }
+        self.seal(block, block_id, &validators, voters, bad_votes)
+    }
+
+    /// Finalizes a block whose votes were already checked when it was first
+    /// played: `voters` are taken as they are, with no signatures.
+    ///
+    /// **Only for a node replaying its own journal** (see `Devnet::replay`).
+    /// The journal is written by this node as it finalizes blocks, so every
+    /// vote in it was checked once already. Anything that arrives from
+    /// outside must go through `finalize`.
+    pub(crate) fn finalize_trusted(
+        &mut self,
+        block: &Block,
+        voters: &BTreeSet<Address>,
+    ) -> Result<Finalized> {
+        self.check_place(block)?;
+        let validators = self.validators(block.slot);
+        let voters: BTreeSet<Address> = voters
+            .iter()
+            .copied()
+            .filter(|who| validators.contains(who))
+            .collect();
+        self.seal(block, block.hash(), &validators, voters, 0)
+    }
+
+    /// The checks that do not depend on votes: the right slot, on top of the
+    /// head, from this slot's leader.
+    fn check_place(&self, block: &Block) -> Result<()> {
+        let slot = block.slot;
+        if slot != self.next_slot {
+            return Err(Error::WrongSlot {
+                expected: self.next_slot,
+                got: slot,
+            });
+        }
+        if block.parent != self.head {
+            return Err(Error::WrongParent);
+        }
+        if block.txs.len() > MAX_TXS_PER_BLOCK {
+            return Err(Error::BlockTooBig("too many transactions"));
+        }
+        if block_gas(&block.txs) > BLOCK_GAS_LIMIT {
+            return Err(Error::BlockTooBig("asks for more gas than a block holds"));
+        }
+        let leader = self
+            .leader(slot)
+            .ok_or(Error::NoQuorum { have: 0, need: 1 })?;
+        if block.proposer != leader {
+            return Err(Error::WrongProposer {
+                slot,
+                expected: leader,
+                got: block.proposer,
+            });
+        }
+        Ok(())
+    }
+
+    /// With the voters known: check the quorum, run the transactions, pay.
+    fn seal(
+        &mut self,
+        block: &Block,
+        block_id: Hash,
+        validators: &[Address],
+        voters: BTreeSet<Address>,
+        bad_votes: usize,
+    ) -> Result<Finalized> {
+        let slot = block.slot;
         let quorum = Self::quorum(validators.len());
         if voters.len() < quorum {
             return Err(Error::NoQuorum {
@@ -325,6 +388,7 @@ impl Chain {
         let released = self.release_bonds()?;
         Ok(Finalized {
             block: block_id,
+            parent: block.parent,
             proposer: block.proposer,
             voters: voters.into_iter().collect(),
             absent,
@@ -365,10 +429,12 @@ impl Chain {
     /// Runs one transaction. Never fails the block: the result says what
     /// happened.
     fn apply(&mut self, slot: u64, tx: &Tx) -> TxReport {
-        match tx {
+        let mut report = match tx {
             Tx::Announce(bytes) => self.apply_announce(slot, bytes),
             Tx::Signed(signed) => self.apply_signed(slot, signed),
-        }
+        };
+        report.id = tx.id();
+        report
     }
 
     fn apply_announce(&mut self, slot: u64, bytes: &[u8]) -> TxReport {
@@ -383,6 +449,7 @@ impl Chain {
             },
         };
         TxReport {
+            id: Hash::default(),
             sender,
             kind: TxKind::Announce,
             outcome,
@@ -417,11 +484,19 @@ impl Chain {
                 to: *to,
                 amount: *amount,
             },
-            Body::Call { spell, .. } => TxKind::Call { spell: *spell },
+            Body::Call { spell, .. } => TxKind::Call {
+                spell: *spell,
+                value: Vec::new(),
+            },
+            Body::CallWith { spell, value, .. } => TxKind::Call {
+                spell: *spell,
+                value: value.clone(),
+            },
             Body::Leave => TxKind::Leave,
             Body::Deploy { wasm, .. } => TxKind::Deploy { bytes: wasm.len() },
         };
         let rejected = |sender, error: Error| TxReport {
+            id: Hash::default(),
             sender,
             kind: kind.clone(),
             outcome: TxOutcome::Rejected {
@@ -485,14 +560,22 @@ impl Chain {
                 init,
             } => {
                 let gas = (*gas_limit).min(MAX_TX_GAS);
-                match self
-                    .spells
-                    .deploy_wasm(&self.vm, sender, *salt, wasm, init, slot, gas)
-                {
+                match self.spells.deploy_wasm_tx(
+                    &self.vm,
+                    &mut self.ledger,
+                    sender,
+                    *salt,
+                    wasm,
+                    init,
+                    &[],
+                    slot,
+                    gas,
+                ) {
                     Ok(done) => TxOutcome::Deployed {
                         spell: done.address,
                         gas_used: done.gas_used,
                         events: done.events,
+                        emitters: done.emitters,
                     },
                     Err(error) => {
                         let gas_used = match &error {
@@ -510,13 +593,35 @@ impl Chain {
                 spell,
                 gas_limit,
                 input,
+            }
+            | Body::CallWith {
+                spell,
+                gas_limit,
+                input,
+                ..
             } => {
                 let gas = (*gas_limit).min(MAX_TX_GAS);
-                match self.spells.call(*spell, sender, slot, gas, input) {
+                let value: Vec<_> = match &tx.body {
+                    Body::CallWith { value, .. } => value
+                        .iter()
+                        .map(|(coin, amount)| (coin.asset(), *amount))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                match self.spells.call_tx(
+                    &mut self.ledger,
+                    *spell,
+                    sender,
+                    &value,
+                    slot,
+                    gas,
+                    input,
+                ) {
                     Ok(done) => match done.result {
                         Ok(_) => TxOutcome::Ok {
                             gas_used: done.gas_used,
                             events: done.events,
+                            emitters: done.emitters,
                         },
                         Err(error) => TxOutcome::Failed {
                             reason: error.to_string(),
@@ -540,6 +645,7 @@ impl Chain {
                 .transfer_coin(Coin::Sabbat, FEE_POOL, sender, cap - fee);
         }
         TxReport {
+            id: Hash::default(),
             sender: Some(sender),
             kind,
             outcome,
@@ -628,4 +734,17 @@ fn gas_of(outcome: &TxOutcome) -> u64 {
 /// How many transactions a leader may put in one block.
 pub const fn block_capacity() -> usize {
     MAX_TXS_PER_BLOCK
+}
+
+/// The gas a transaction asks for, against the block's `BLOCK_GAS_LIMIT`.
+pub fn tx_gas(tx: &Tx) -> u64 {
+    match tx {
+        Tx::Signed(signed) => signed.body.gas_asked(),
+        Tx::Announce(_) => 0,
+    }
+}
+
+/// The gas a block's transactions ask for together.
+pub fn block_gas(txs: &[Tx]) -> u64 {
+    txs.iter().map(tx_gas).fold(0, u64::saturating_add)
 }

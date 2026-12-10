@@ -104,7 +104,7 @@ function drawRoll(state, ctx) {
         h("div", { class: "earn" }, group(v.earned), " ", state.coin.symbol),
         BigInt(v.earned_fees) > 0n ? h("div", { class: "muted small" }, "+ ", tokens(v.earned_fees, state.main_coin.decimals, state.main_coin.decimals), " ", state.main_coin.symbol, " in fees") : null,
         h("div", { class: "row-actions" },
-          h("button", { class: "btn small", type: "button", disabled: v.rotating || v.status === "left", on: { click: () => ctx.act("rotate", { validator: v.name }) } },
+          h("button", { class: "btn small devnet-only", type: "button", disabled: v.rotating || v.status === "left", on: { click: () => ctx.act("rotate", { validator: v.name }) } },
             v.rotating ? "Key on its way" : "Rotate key"),
           seatButton(v, state, ctx))));
   }));
@@ -142,11 +142,11 @@ function seatButton(v, state, ctx) {
   const s = state.seats;
   if (v.status === "left") {
     const short = BigInt(v.coins) < BigInt(s.bond);
-    return h("button", { class: "btn small", type: "button", disabled: short, title: short ? `A seat needs ${group(s.bond)} ${state.coin.symbol}` : "", on: { click: () => ctx.act("join", { name: v.name }) } }, "Take a seat");
+    return h("button", { class: "btn small devnet-only", type: "button", disabled: short, title: short ? `A seat needs ${group(s.bond)} ${state.coin.symbol}` : "", on: { click: () => ctx.act("join", { name: v.name }) } }, "Take a seat");
   }
   if (v.status === "leaving") return h("button", { class: "btn small", type: "button", disabled: true }, v.leaves_at > state.slot ? "Leaving" : "Unbonding");
   const last = s.staying <= s.min;
-  return h("button", { class: "btn small danger", type: "button", disabled: last, title: last ? `The circle cannot drop below ${s.min} seats` : "", on: { click: () => ctx.act("leave", { name: v.name }) } }, "Leave circle");
+  return h("button", { class: "btn small danger devnet-only", type: "button", disabled: last, title: last ? `The circle cannot drop below ${s.min} seats` : "", on: { click: () => ctx.act("leave", { name: v.name }) } }, "Leave circle");
 }
 
 // ── The chart ──────────────────────────────────────────────────────────

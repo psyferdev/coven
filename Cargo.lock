@@ -159,10 +159,13 @@ dependencies = [
 name = "coven-chain"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "coven-sdk",
  "coven-spells",
  "coven-vm",
  "pq-crypto",
  "pq-votes",
+ "sha2",
  "sha3",
  "thiserror",
  "wat",
@@ -174,8 +177,30 @@ version = "0.1.0"
 dependencies = [
  "coven-chain",
  "coven-spells",
+ "coven-vm",
  "pq-votes",
  "rand_core 0.6.4",
+ "serde_json",
+ "sha2",
+ "wat",
+]
+
+[[package]]
+name = "coven-sdk"
+version = "0.1.0"
+dependencies = [
+ "coven-spell-macros",
+ "coven-spells",
+]
+
+[[package]]
+name = "coven-spell-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "sha3",
+ "syn 2.0.119",
 ]
 
 [[package]]

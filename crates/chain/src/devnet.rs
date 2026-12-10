@@ -13,9 +13,9 @@
 //! - **Devnet keys come from names.** `alice` always gets the same keys, so
 //!   addresses stay the same between runs and logs are comparable. That also
 //!   means these keys are public knowledge: never put value behind them.
-//! - **The demo traffic** (token transfers around a ring, an occasional coin
-//!   transfer) exists so a fresh chain has something to show. `Config::traffic`
-//!   turns it off.
+//! - **The demo traffic** (small Sabbat transfers around a ring, an occasional
+//!   Esbat transfer) exists so a fresh chain has something to show.
+//!   `Config::traffic` turns it off.
 //! - **The last validator is flaky on purpose** (`Config::flaky`): it skips
 //!   every third vote and turn, which makes the utility rewards visible.
 //! - **Two networks, one process.** `Config::network` picks the rules
@@ -31,24 +31,23 @@
 //!   from the faucet.
 
 use crate::block::Block;
-use crate::chain::{block_capacity, Chain};
+use crate::chain::{block_capacity, tx_gas, Chain};
 use crate::error::{Error, Result};
 use crate::fees;
 use crate::genesis::{Allocation, Genesis};
 use crate::hash::shake;
+use crate::journal::Input;
 use crate::ledger::Coin;
 use crate::network::Network;
 use crate::report::{SlotReport, SlotResult, TxKind, TxOutcome, TxReport};
 use crate::settings::{
-    MAINNET_ALLOCATION, MAINNET_SBBT_SUPPLY, MAX_TX_GAS, MIN_ACTIVATION_DELAY, SBBT_UNIT,
-    SLOTS_PER_MOON, UNBOND_MOONS,
+    MAINNET_ALLOCATION, MAINNET_SBBT_SUPPLY, MIN_ACTIVATION_DELAY, SBBT_UNIT, SLOTS_PER_MOON,
+    UNBOND_MOONS,
 };
-use crate::spells::NativeEntry;
 use crate::tx::{Body, Tx};
 use crate::validator::{Action, Behavior, Validator, ACTIVATION_SLACK, ROTATE_WHEN_LEFT};
 use crate::wallet::Wallet;
-use coven_spells::{method, Address, Amount, ManagedToken, Reader, Writer};
-use coven_vm::Vm;
+use coven_spells::Address;
 use std::collections::{BTreeMap, BTreeSet};
 
 // ── Settings ────────────────────────────────────────────────────────────
@@ -56,15 +55,13 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const NAMES: [&str; 10] = [
     "alice", "bob", "carol", "dave", "erin", "frank", "grace", "heidi", "ivan", "judy",
 ];
-/// One whole token of the demo spell (it has 9 decimals).
-pub const TOKEN_UNIT: Amount = 1_000_000_000;
-/// Tokens created when the demo spell is deployed, all given to the first validator.
-const TOKEN_SUPPLY: Amount = 1_000_000 * TOKEN_UNIT;
-/// What the first validator sends to each of the others to get things going.
-const TOKEN_FUNDING: Amount = 100 * TOKEN_UNIT;
-/// Gas given to each demo transaction.
-/// Gas limit the devnet gives its own demo calls (and the front end's token buttons).
+/// Gas limit the node gives the read-only spell questions it asks (see
+/// `Spells::dry_run`). Nothing is charged for it.
 pub const DEMO_GAS: u64 = 200_000;
+/// The unit of the demo traffic's Sabbat ring: 0.01 SBBT. Each slot one
+/// validator passes one to nine of these to the next, so it is small beside the
+/// 1,000 SBBT each testnet validator starts with.
+const RING_UNIT: u128 = SBBT_UNIT / 100;
 /// Every this-many slots, one validator sends a few coins to another.
 const COIN_TRANSFER_EVERY: u64 = 5;
 const COIN_TRANSFER_AMOUNT: u128 = 25;
@@ -77,25 +74,24 @@ pub const MAX_MEMPOOL: usize = 500;
 /// Longest wallet name.
 const MAX_NAME_LEN: usize = 16;
 /// What the testnet faucet hands out each tap: 250 Esbat (enough for a seat),
-/// 100 Sabbat (about 100,000 plain transfers of fees), and 100 demo tokens
-/// (base units). The faucet is one wallet with its own balance, so it can run
-/// dry; it never borrows from a validator.
+/// and 100 Sabbat (about 100,000 plain transfers of fees). The faucet is one
+/// wallet with its own balance, so it can run dry; it never borrows from a
+/// validator.
 pub const FAUCET_ESBT: u128 = 250;
 pub const FAUCET_SBBT: u128 = 100 * SBBT_UNIT;
-pub const FAUCET_TOKENS: Amount = 100 * TOKEN_UNIT;
 /// How long an address waits between taps, in slots (30 slots is 2 minutes at
 /// the 4 s slot time). Per address, so making wallets gets round it, but a
 /// devnet has at most `MAX_WALLETS` of them.
 pub const FAUCET_COOLDOWN_SLOTS: u64 = 30;
 /// How many taps the faucet is stocked for at genesis (`Config::faucet_taps`).
 /// It is created with exactly that many taps' worth of Esbat, Sabbat (the
-/// testnet's Sabbat is play money, with no fixed total) and tokens, plus
+/// testnet's Sabbat is play money, with no fixed total), plus
 /// `FAUCET_FEE_ALLOWANCE` of Sabbat per tap to pay its own fees. When the stock
 /// is gone the faucet says so (`Error::FaucetDry`) and stays dry: nothing
 /// tops it up.
 pub const FAUCET_TAPS: u64 = 1_000;
 /// Sabbat per tap set aside for the faucet's own fees: 5 SBBT, far more than
-/// the three transactions of a tap ever cost (about 0.003 SBBT plus gas).
+/// the two transactions of a tap ever cost (about 0.002 SBBT).
 pub const FAUCET_FEE_ALLOWANCE: u128 = 5 * SBBT_UNIT;
 /// The faucet's wallet name. Reserved: nobody else can create it.
 pub const FAUCET_NAME: &str = "faucet";
@@ -124,15 +120,16 @@ pub struct Config {
     /// Moons a bond stays locked after its seat stops voting. The real value
     /// is 3 days (`UNBOND_MOONS`); use a small one to watch a leave finish.
     pub unbond_moons: u64,
-    /// The demo token as compiled Wasm (`guests/managed-token`), run through
-    /// the VM. `None` runs the same spell natively, compiled into the node.
-    /// The two behave the same (see the parity tests); this option exists so
-    /// a devnet can exercise the whole path: transaction, registry, VM.
-    pub token_wasm: Option<Vec<u8>>,
     /// Which rules to run (see `network.rs`). `Mainnet` is a rehearsal.
     pub network: Network,
     /// How many taps the testnet faucet is stocked for (`FAUCET_TAPS`).
     pub faucet_taps: u64,
+    /// Where the node's own keys (validators, the faucet, devnet wallets)
+    /// come from. `None`: from their names, which anyone can repeat, so
+    /// anyone could sign as `alice`. Fine on your own computer; a public node
+    /// MUST set a secret (see `coven gather --public`). Not written to the
+    /// journal: `keys=secret` there only says that one is needed.
+    pub secret: Option<[u8; 32]>,
 }
 
 impl Default for Config {
@@ -143,9 +140,9 @@ impl Default for Config {
             flaky: true,
             traffic: true,
             unbond_moons: UNBOND_MOONS,
-            token_wasm: None,
             network: Network::Testnet,
             faucet_taps: FAUCET_TAPS,
+            secret: None,
         }
     }
 }
@@ -155,7 +152,6 @@ pub struct Devnet {
     validators: Vec<Validator>,
     wallets: Vec<Wallet>,
     mempool: Vec<Tx>,
-    token: Address,
     traffic: bool,
     /// How many validators the chain started with. The demo traffic uses only
     /// these, so seats that come and go do not disturb it.
@@ -168,6 +164,24 @@ pub struct Devnet {
     system: BTreeSet<String>,
     /// The slot each address last tapped the faucet.
     taps: BTreeMap<Address, u64>,
+    /// What happened from outside since the owner last asked (`take_inputs`):
+    /// what a node writes to its journal (see `journal.rs`).
+    inputs: Vec<Input>,
+    /// While replaying a journal: who voted in the slot being replayed.
+    trusted_voters: Option<Vec<u8>>,
+    /// See `Config::secret`.
+    secret: Option<[u8; 32]>,
+}
+
+const WALLET_DOMAIN: &str = "coven/devnet/wallet/v0";
+
+/// The seed of a key the devnet holds: from its name alone, or from a secret
+/// and its name (see `Config::secret`).
+fn key_seed(secret: Option<&[u8; 32]>, domain: &str, name: &str) -> [u8; 32] {
+    match secret {
+        Some(secret) => shake::<32>(domain, &[secret, name.as_bytes()]),
+        None => shake::<32>(domain, &[name.as_bytes()]),
+    }
 }
 
 impl Devnet {
@@ -190,7 +204,7 @@ impl Devnet {
                 } else {
                     Behavior::Steady
                 };
-            let seed = shake::<32>("coven/devnet/v0", &[name.as_bytes()]);
+            let seed = key_seed(config.secret.as_ref(), "coven/devnet/v0", name);
             let (validator, announcement) =
                 Validator::new(name, &seed, config.key_height, behavior)?;
             validators.push(validator);
@@ -203,8 +217,9 @@ impl Devnet {
         let mut system = BTreeSet::new();
         let mut wallets = Vec::new();
         let addresses: Vec<Address> = validators.iter().map(|v| v.address).collect();
+        let secret = config.secret;
         let mut chain_wallet = |name: &str| -> Result<Address> {
-            let seed = shake::<32>("coven/devnet/wallet/v0", &[name.as_bytes()]);
+            let seed = key_seed(secret.as_ref(), WALLET_DOMAIN, name);
             let wallet = Wallet::new(name, &seed)?;
             let address = wallet.address;
             system.insert(name.to_string());
@@ -255,55 +270,67 @@ impl Devnet {
         }
         let mut chain = Chain::from_genesis(&start)?;
         chain.seats.set_unbond_moons(config.unbond_moons);
-        let admin = validators[0].address;
-        let init = Writer::new()
-            .byte(method::DEPLOY)
-            .address(admin)
-            .amount(TOKEN_SUPPLY)
-            .finish();
-        let token = match &config.token_wasm {
-            Some(wasm) => {
-                chain
-                    .spells
-                    .deploy_wasm(&Vm::default(), admin, 0, wasm, &init, 0, MAX_TX_GAS)?
-                    .address
-            }
-            None => {
-                let entry: NativeEntry = ManagedToken::dispatch;
-                chain
-                    .spells
-                    .deploy_native(admin, 0, "managed_token", entry, &init, 0, DEMO_GAS)?
-                    .address
-            }
-        };
-
-        // The faucet's stock of demo tokens is part of genesis too: the admin
-        // hands it over before the first block, as a plain call.
-        if network.has_faucet() {
-            let faucet = wallets[0].address;
-            let input = Writer::new()
-                .byte(method::TRANSFER)
-                .address(faucet)
-                .amount(Amount::from(config.faucet_taps) * FAUCET_TOKENS)
-                .finish();
-            let done = chain.spells.call(token, admin, 0, DEMO_GAS, &input)?;
-            done.result
-                .map_err(|_| Error::Malformed("faucet token stock"))?;
-        }
-
         Ok(Self {
             chain,
             validators,
             wallets,
             mempool: Vec::new(),
-            token,
             traffic: config.traffic,
             founders: config.validators,
             key_height: config.key_height,
             applicants: Vec::new(),
             system,
             taps: BTreeMap::new(),
+            inputs: Vec::new(),
+            trusted_voters: None,
+            secret: config.secret,
         })
+    }
+
+    // ── The journal ─────────────────────────────────────────────────────
+    /// Everything that happened from outside since the last call, oldest
+    /// first, for a node to append to its journal. Nothing is recorded for a
+    /// call that failed, since it changed nothing.
+    pub fn take_inputs(&mut self) -> Vec<Input> {
+        std::mem::take(&mut self.inputs)
+    }
+
+    /// Plays one journal input again. A slot replays with the voters the
+    /// journal names and no vote signatures (see `journal.rs` for why that is
+    /// safe only for a node's own journal). Returns the slot's report for a
+    /// `Step`. An error means the journal and the chain disagree: stop.
+    pub fn replay(&mut self, input: &Input) -> Result<Option<SlotReport>> {
+        let report = match input {
+            Input::Step { voters, .. } => {
+                self.trusted_voters = Some(voters.clone());
+                let report = self.step();
+                self.trusted_voters = None;
+                Some(report)
+            }
+            Input::Tx(bytes) => {
+                self.submit_raw(Tx::decode(bytes)?)?;
+                None
+            }
+            Input::Wallet(name) => {
+                self.create_wallet(name)?;
+                None
+            }
+            Input::Faucet(to) => {
+                self.faucet(*to)?;
+                None
+            }
+            Input::Join(name) => {
+                self.join(name)?;
+                None
+            }
+            Input::Rotate(name) => {
+                self.rotate(name)?;
+                None
+            }
+        };
+        // The journal already holds these.
+        self.inputs.clear();
+        Ok(report)
     }
 
     // ── Reading ─────────────────────────────────────────────────────────
@@ -314,11 +341,6 @@ impl Devnet {
     /// Which rules this devnet runs.
     pub fn network(&self) -> Network {
         self.chain.network()
-    }
-
-    /// The demo token spell.
-    pub fn token(&self) -> Address {
-        self.token
     }
 
     /// `(name, address)` for every validator, in the order they were made.
@@ -342,18 +364,6 @@ impl Devnet {
         self.mempool.len()
     }
 
-    /// How much of the demo token `who` holds (a read-only call).
-    pub fn token_balance(&self, who: Address) -> Amount {
-        let input = Writer::new().byte(method::BALANCE_OF).address(who).finish();
-        self.chain
-            .spells
-            .dry_run(self.token, who, self.chain.next_slot(), DEMO_GAS, &input)
-            .ok()
-            .and_then(|outcome| outcome.result.ok())
-            .and_then(|bytes| Reader::new(&bytes).amount().ok())
-            .unwrap_or(0)
-    }
-
     // ── Accounts people can use ─────────────────────────────────────────
     /// Makes a wallet: an account with no vote key, for sending and holding.
     /// Names are 1 to 16 letters, digits, `-` or `_`, and unique among all
@@ -373,10 +383,11 @@ impl Devnet {
         if !usable || self.address_of(&name).is_some() || theirs >= MAX_WALLETS {
             return Err(Error::BadName(name));
         }
-        let seed = shake::<32>("coven/devnet/wallet/v0", &[name.as_bytes()]);
+        let seed = key_seed(self.secret.as_ref(), WALLET_DOMAIN, &name);
         let wallet = Wallet::new(&name, &seed)?;
         let address = wallet.address;
         self.wallets.push(wallet);
+        self.inputs.push(Input::Wallet(name));
         Ok(address)
     }
 
@@ -405,8 +416,7 @@ impl Devnet {
     }
 
     /// Hands `to` a little to start with: `FAUCET_ESBT` Esbat, `FAUCET_SBBT`
-    /// Sabbat and `FAUCET_TOKENS` demo tokens, sent by the faucet wallet as
-    /// three ordinary transactions. Testnet only, and once per address per
+    /// Sabbat, sent by the faucet wallet as two ordinary transactions. Testnet only, and once per address per
     /// `FAUCET_COOLDOWN_SLOTS`. The faucet pays the fees itself.
     pub fn faucet(&mut self, to: Address) -> Result<()> {
         if !self.network().has_faucet() {
@@ -419,14 +429,18 @@ impl Devnet {
                 return Err(Error::FaucetCooldown { ready_at });
             }
         }
-        // Three taps' worth of fees is far less than this; the check is for
-        // the coins the tap itself hands out.
+        // Two transactions' worth of fees is far less than this; the check is
+        // for the coins the tap itself hands out.
         let faucet = self.address_of(FAUCET_NAME).ok_or(Error::FaucetOff)?;
         let ledger = &self.chain.ledger;
         if ledger.balance_of(Coin::Esbat, faucet) < FAUCET_ESBT
             || ledger.balance_of(Coin::Sabbat, faucet)
-                < FAUCET_SBBT + fees::cap(&token_transfer_body(self.token, to, 0))
-            || self.token_balance(faucet) < FAUCET_TOKENS
+                < FAUCET_SBBT
+                    + 2 * fees::cap(&Body::Transfer {
+                        coin: Coin::Sabbat,
+                        to,
+                        amount: 0,
+                    })
         {
             return Err(Error::FaucetDry);
         }
@@ -441,11 +455,11 @@ impl Devnet {
                 to,
                 amount: FAUCET_SBBT,
             },
-            token_transfer_body(self.token, to, FAUCET_TOKENS),
         ] {
             self.submit_signed(FAUCET_NAME, body)?;
         }
         self.taps.insert(to, slot);
+        self.inputs.push(Input::Faucet(to));
         Ok(())
     }
 
@@ -464,7 +478,12 @@ impl Devnet {
         if self.system.contains(name) {
             return Err(Error::Malformed("account name (it belongs to the chain)"));
         }
-        self.submit_signed(name, body)
+        let sender = self.submit_signed(name, body)?;
+        // The exact bytes, so the transaction keeps its id after a replay.
+        if let Some(tx) = self.mempool.last() {
+            self.inputs.push(Input::Tx(tx.encode()));
+        }
+        Ok(sender)
     }
 
     /// `submit_as` without the guard on the chain's own wallets.
@@ -529,7 +548,9 @@ impl Devnet {
         if have < need {
             return Err(Error::CannotPayFee { have, need });
         }
-        self.mempool.push(Tx::Signed(signed));
+        let tx = Tx::Signed(signed);
+        self.inputs.push(Input::Tx(tx.encode()));
+        self.mempool.push(tx);
         Ok(sender)
     }
 
@@ -567,7 +588,7 @@ impl Devnet {
             bytes
         } else {
             // A wallet applies with its own identity, so its address stays the same.
-            let seed = shake::<32>("coven/devnet/wallet/v0", &[name.as_bytes()]);
+            let seed = key_seed(self.secret.as_ref(), WALLET_DOMAIN, &name);
             let (applicant, bytes) =
                 Validator::new_joining(&name, &seed, self.key_height, first_slot)?;
             self.applicants.retain(|a| a.name != name);
@@ -575,6 +596,7 @@ impl Devnet {
             bytes
         };
         self.mempool.push(Tx::Announce(bytes));
+        self.inputs.push(Input::Join(name));
         Ok(first_slot)
     }
 
@@ -615,6 +637,7 @@ impl Devnet {
         match validator.rotate_now(slot)? {
             Some(Action::Announce(bytes)) => {
                 self.mempool.push(Tx::Announce(bytes));
+                self.inputs.push(Input::Rotate(name.to_string()));
                 Ok(true)
             }
             None => Ok(false),
@@ -637,6 +660,17 @@ impl Devnet {
             .is_some_and(Validator::rotation_pending)
     }
 
+    /// Notes a played slot for the journal, stamped with this machine's clock.
+    fn record_step(&mut self, voters: &[u8]) {
+        let seen_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        self.inputs.push(Input::Step {
+            seen_ms,
+            voters: voters.to_vec(),
+        });
+    }
+
     // ── Playing a slot ──────────────────────────────────────────────────
     /// Plays one slot and says what happened.
     pub fn step(&mut self) -> SlotReport {
@@ -655,6 +689,8 @@ impl Devnet {
         };
 
         let Some(leader) = self.chain.leader(slot) else {
+            self.trusted_voters = None;
+            self.record_step(&[]);
             self.chain.skip_slot();
             return report(SlotResult::Skipped {
                 leader: None,
@@ -667,6 +703,8 @@ impl Devnet {
             .find(|v| v.address == leader)
             .is_none_or(|v| !v.will_propose(slot));
         if silent {
+            self.trusted_voters = None;
+            self.record_step(&[]);
             self.chain.skip_slot();
             return report(SlotResult::Skipped {
                 leader: Some(leader),
@@ -677,14 +715,38 @@ impl Devnet {
         let block = self.build_block(slot, leader);
         let id = block.hash();
         let circle = self.chain.validators(slot);
-        let votes: Vec<_> = self
-            .validators
-            .iter_mut()
-            .filter(|v| circle.contains(&v.address))
-            .filter_map(|v| v.vote(slot, &id))
-            .collect();
+        let result = match self.trusted_voters.take() {
+            // Replaying the journal: these voted when the slot was first
+            // played, and their votes were checked then.
+            Some(mask) => {
+                let voters: BTreeSet<Address> = self
+                    .validators
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0))
+                    .map(|(_, v)| v.address)
+                    .collect();
+                self.record_step(&mask);
+                self.chain.finalize_trusted(&block, &voters)
+            }
+            None => {
+                let mut mask = vec![0u8; self.validators.len().div_ceil(8)];
+                let mut votes = Vec::new();
+                for (i, v) in self.validators.iter_mut().enumerate() {
+                    if !circle.contains(&v.address) {
+                        continue;
+                    }
+                    if let Some(vote) = v.vote(slot, &id) {
+                        mask[i / 8] |= 1 << (i % 8);
+                        votes.push(vote);
+                    }
+                }
+                self.record_step(&mask);
+                self.chain.finalize(&block, &votes)
+            }
+        };
 
-        match self.chain.finalize(&block, &votes) {
+        match result {
             Ok(done) => {
                 self.learn_from(&done.txs);
                 report(SlotResult::Finalized(done))
@@ -729,10 +791,19 @@ impl Devnet {
         let mut nonces = BTreeMap::new();
         let mut txs = Vec::new();
         let mut later = Vec::new();
+        let mut gas = 0u64;
+        // Once one waits, the rest wait too: a sender's later transactions
+        // must not overtake an earlier one (their numbers would be wrong).
+        let mut full = false;
         for tx in std::mem::take(&mut self.mempool) {
-            if txs.len() >= block_capacity() {
+            let asks = tx_gas(&tx);
+            full = full
+                || txs.len() >= block_capacity()
+                || gas + asks > crate::settings::BLOCK_GAS_LIMIT;
+            if full {
                 later.push(tx);
             } else if self.chain.admit(slot, &tx, &mut nonces).is_ok() {
+                gas += asks;
                 txs.push(tx);
             } // anything the chain refuses is dropped
         }
@@ -807,20 +878,24 @@ impl Devnet {
             self.validators[(index + 1) % count].address,
         );
 
-        // First, the first validator hands out starting tokens, one per slot.
-        if (1..count as u64).contains(&slot) {
-            let receiver = self.validators[slot as usize].address;
-            let first = self.validators[0].name.clone();
-            let _ = self.send_tokens(&first, receiver, TOKEN_FUNDING);
-        } else if slot >= count as u64 {
-            // Then everyone passes a few tokens to the next in a ring.
-            let _ = self.send_tokens(&from, to, (1 + slot % 9) as Amount * TOKEN_UNIT);
+        // Everyone passes a little Sabbat to the next validator in a ring, one
+        // transfer a slot. It pays the fee like any other transaction.
+        if slot >= 1 {
+            let amount = (1 + slot % 9) as u128 * RING_UNIT;
+            let _ = self.submit_signed(
+                &from,
+                Body::Transfer {
+                    coin: Coin::Sabbat,
+                    to,
+                    amount,
+                },
+            );
         }
 
         if slot > 0 && slot.is_multiple_of(COIN_TRANSFER_EVERY) {
             let sender = &self.validators[index];
             if self.chain.ledger.balance(sender.address) >= COIN_TRANSFER_AMOUNT * 2 {
-                let _ = self.submit_as(
+                let _ = self.submit_signed(
                     &from,
                     Body::Transfer {
                         coin: Coin::Esbat,
@@ -830,24 +905,5 @@ impl Devnet {
                 );
             }
         }
-    }
-
-    fn send_tokens(&mut self, from: &str, to: Address, amount: Amount) -> Result<()> {
-        let body = token_transfer_body(self.token, to, amount);
-        self.submit_as(from, body).map(|_| ())
-    }
-}
-
-/// A call to the demo token's `transfer`.
-fn token_transfer_body(token: Address, to: Address, amount: Amount) -> Body {
-    let input = Writer::new()
-        .byte(method::TRANSFER)
-        .address(to)
-        .amount(amount)
-        .finish();
-    Body::Call {
-        spell: token,
-        gas_limit: DEMO_GAS,
-        input,
     }
 }

@@ -12,7 +12,17 @@
     circle.js      "The circle": validators around the table, live
     validators.js  who is doing the work, and what they earn
     accounts.js    wallets, balances, faucet
-    spells.js      the demo token: call it, ask it questions
+    stats.js       block speed, finality and the other vital signs
+    explorer.js    search blocks, transactions and accounts
+    spaces.js      small websites stored on the chain (spaces-sdk.js runs inside them)
+    streams.js     names, profiles and posts on the chain
+    space-templates.js  starter spaces and the SDK cheat sheet
+    space-backend.js    deploying and linking a space's Wasm spell
+    wallet.js      the browser wallet: keys kept in this browser, signing here
+    wallet-panel.js  its panel on the Accounts page
+    endpoint.js    which node to talk to (this one, unless the page says otherwise)
+    vendor/        coven-core.js, generated from snap/src/coven.ts (do not edit)
+    spells.js      the spells deployed on the chain
     keys.js        vote keys and when they run out
     moon.js        the moon page, with the 3D moon (moon-gl.js)
 -->
@@ -22,10 +32,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Coven</title>
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="preload" href="/fonts/im-fell-english.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="/fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/im-fell-english.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -48,9 +58,9 @@
           <p id="network" class="network"></p>
         </div>
         <div class="controls" role="group" aria-label="Chain clock">
-          <button class="btn" id="play" type="button">Pause</button>
-          <button class="btn" id="step" type="button">Next slot</button>
-          <label class="pace">Speed
+          <button class="btn devnet-only" id="play" type="button">Pause</button>
+          <button class="btn devnet-only" id="step" type="button">Next slot</button>
+          <label class="pace devnet-only">Speed
             <select id="pace">
               <option value="1000">Slow</option>
               <option value="300">Steady</option>
@@ -70,7 +80,6 @@
       <div class="seg" role="radiogroup" aria-label="What to send">
         <label><input type="radio" name="asset" value="sabbat" checked><span id="asset-sabbat">Sabbat</span></label>
         <label><input type="radio" name="asset" value="coin"><span id="asset-coin">Esbat</span></label>
-        <label><input type="radio" name="asset" value="token"><span id="asset-token">Tokens</span></label>
       </div>
       <div class="field"><label for="send-from">From</label><select id="send-from" required></select></div>
       <div class="field"><label for="send-to">To</label>
@@ -88,6 +97,6 @@
   </dialog>
 
   <div id="toasts" role="status" aria-live="polite"></div>
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -5,23 +5,22 @@
 //! network; `mod.rs` does the locking and the writing.
 //!
 //!     POST /api/send      ?from=&to=&amount=&coin=      send ESBT (coin=esbat, the default) or SBBT (coin=sabbat)
-//!     POST /api/token     ?from=&method=&…              call the demo token
-//!     GET  /api/query     ?method=&…                    ask the token (changes nothing)
 //!     POST /api/rotate    ?validator=                   start a vote-key rotation now
 //!     POST /api/join      ?name=                        apply for a seat (locks the bond)
 //!     POST /api/leave     ?name=                        give a seat up at the next new moon
 //!     POST /api/wallet    ?name=                        make a wallet
-//!     POST /api/faucet    ?to=                          a little ESBT, SBBT and MTK (testnet only)
+//!     POST /api/faucet    ?to=                          a little ESBT and SBBT (testnet only)
 //!     POST /api/control   ?action=pause|resume|step&pace=
 //!     POST /api/submit    (body: a signed transaction as hex)   queue a transaction signed elsewhere
 //!     GET  /api/account   ?address=0x…                  balances, next transaction number, network
+//!     …    /api/space*    pages made of HTML, JS and CSS; see `spaces.rs`
 //!
 //! Dev notes:
 //! - Accounts are named (`alice`, a wallet's name) or given as `0x` + 40 hex
 //!   digits. Senders must be names: those are the accounts whose keys the
 //!   devnet holds (see `wallet.rs` in the chain crate).
-//! - **ESBT is a whole number; SBBT has 6 decimals; MTK has 9.** `parse_tokens`
-//!   and `parse_sabbat` read `12.5` without ever using floating point.
+//! - **ESBT is a whole number; SBBT has 6 decimals.** `parse_sabbat` reads
+//!   `12.5` without ever using floating point.
 //! - Sending costs a fee in SBBT (`fees.rs` in the chain crate), so a sender
 //!   with no SBBT is told so before anything is queued.
 //! - **Real wallets use `/api/submit`.** The wallet (the `coven wallet`
@@ -33,11 +32,10 @@
 
 use super::http::Request;
 use super::json::Obj;
+use super::spaces;
 use super::state::Node;
-use coven_chain::{
-    fee_cap, Body, Coin, Tx, FEE_BASE, FEE_PER_GAS, SBBT_DECIMALS, SBBT_UNIT, TOKEN_UNIT,
-};
-use coven_spells::{method, Address, Reader, Writer, DECIMALS, SYMBOL};
+use coven_chain::{fee_cap, Body, Coin, Tx, FEE_BASE, FEE_PER_GAS, SBBT_DECIMALS, SBBT_UNIT};
+use coven_spells::Address;
 
 // ── Settings ────────────────────────────────────────────────────────────
 /// Fastest and slowest pace the page may ask for (milliseconds per slot).
@@ -48,11 +46,17 @@ pub type Reply = Result<String, String>;
 
 /// Runs the action for this request, or `None` if the route is unknown.
 pub fn handle(node: &mut Node, request: &Request) -> Option<Reply> {
+    if let Some(reply) = super::explorer::handle(node, request) {
+        return Some(reply);
+    }
     let post = request.method == "POST";
+    if super::http::access().public && signs_for_someone(request) {
+        return Some(Err(
+            "this is a public node: it signs for nobody. Use a wallet that keeps its own key (Coven Wallet, the browser extension, or MetaMask)".to_string(),
+        ));
+    }
     let reply = match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/api/send") => send(node, request),
-        ("POST", "/api/token") => token(node, request),
-        ("GET", "/api/query") => query(node, request),
         ("POST", "/api/rotate") => rotate(node, request),
         ("POST", "/api/join") => join(node, request),
         ("POST", "/api/leave") => leave(node, request),
@@ -61,7 +65,22 @@ pub fn handle(node: &mut Node, request: &Request) -> Option<Reply> {
         ("POST", "/api/control") => control(node, request),
         ("POST", "/api/submit") => submit(node, request),
         ("GET", "/api/account") => account_info(node, request),
-        _ => return None,
+        ("GET", "/api/spaces") => spaces::list(node, request),
+        ("GET", "/api/space") => spaces::one(node, request),
+        ("GET", "/api/space/files") => spaces::files(node, request),
+        ("POST", "/api/space/quote") => spaces::quote(node, request),
+        ("POST", "/api/space/preview") => spaces::preview(node, request),
+        ("POST", "/api/deploy/quote") => deploy_quote(node, request),
+        ("POST", "/api/space/create") => spaces::create(node, request),
+        ("POST", "/api/space/update") => spaces::update(node, request),
+        ("POST", "/api/space/set") => spaces::set_value(node, request),
+        _ => match super::media::handle(node, request) {
+            Some(reply) => reply,
+            None => match super::spell_api::handle(node, request) {
+                Some(reply) => reply,
+                None => super::streams::handle(node, request)?,
+            },
+        },
     };
     if post && reply.is_ok() {
         node.touch();
@@ -95,152 +114,6 @@ fn send(node: &mut Node, request: &Request) -> Reply {
         coin.symbol(),
         request.param("to").unwrap_or("?")
     ))
-}
-
-fn token(node: &mut Node, request: &Request) -> Reply {
-    let from = sender(node, request)?;
-    let name = need(request, "method")?;
-    let (input, what) = match name {
-        "transfer" => {
-            let (to, amount) = (account(node, need(request, "to")?)?, tokens(request)?);
-            (
-                Writer::new()
-                    .byte(method::TRANSFER)
-                    .address(to)
-                    .amount(amount)
-                    .finish(),
-                format!(
-                    "sending {} to {}",
-                    show_tokens(amount),
-                    need(request, "to")?
-                ),
-            )
-        }
-        "approve" => {
-            let (spender, amount) = (account(node, need(request, "spender")?)?, tokens(request)?);
-            (
-                Writer::new()
-                    .byte(method::APPROVE)
-                    .address(spender)
-                    .amount(amount)
-                    .finish(),
-                format!(
-                    "letting {} spend {}",
-                    need(request, "spender")?,
-                    show_tokens(amount)
-                ),
-            )
-        }
-        "transfer_from" => {
-            let owner = account(node, need(request, "owner")?)?;
-            let (to, amount) = (account(node, need(request, "to")?)?, tokens(request)?);
-            (
-                Writer::new()
-                    .byte(method::TRANSFER_FROM)
-                    .address(owner)
-                    .address(to)
-                    .amount(amount)
-                    .finish(),
-                format!(
-                    "moving {} from {} to {}",
-                    show_tokens(amount),
-                    need(request, "owner")?,
-                    need(request, "to")?
-                ),
-            )
-        }
-        "mint" => {
-            let (to, amount) = (account(node, need(request, "to")?)?, tokens(request)?);
-            (
-                Writer::new()
-                    .byte(method::MINT)
-                    .address(to)
-                    .amount(amount)
-                    .finish(),
-                format!(
-                    "minting {} for {}",
-                    show_tokens(amount),
-                    need(request, "to")?
-                ),
-            )
-        }
-        "burn" => {
-            let amount = tokens(request)?;
-            (
-                Writer::new().byte(method::BURN).amount(amount).finish(),
-                format!("burning {}", show_tokens(amount)),
-            )
-        }
-        "pause" => (
-            Writer::new().byte(method::PAUSE).finish(),
-            "pausing the token".into(),
-        ),
-        "unpause" => (
-            Writer::new().byte(method::UNPAUSE).finish(),
-            "unpausing the token".into(),
-        ),
-        other => return Err(format!("the token has no `{other}` call")),
-    };
-    node.net
-        .submit_as(
-            &from,
-            Body::Call {
-                spell: node.net.token(),
-                gas_limit: coven_chain::DEMO_GAS,
-                input,
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    done(&format!("{from} is {what}"))
-}
-
-fn query(node: &Node, request: &Request) -> Reply {
-    let name = need(request, "method")?;
-    let (input, is_flag) = match name {
-        "total_supply" => (Writer::new().byte(method::TOTAL_SUPPLY).finish(), false),
-        "balance_of" => (
-            Writer::new()
-                .byte(method::BALANCE_OF)
-                .address(account(node, need(request, "who")?)?)
-                .finish(),
-            false,
-        ),
-        "allowance" => (
-            Writer::new()
-                .byte(method::ALLOWANCE)
-                .address(account(node, need(request, "owner")?)?)
-                .address(account(node, need(request, "spender")?)?)
-                .finish(),
-            false,
-        ),
-        "paused" => (Writer::new().byte(method::PAUSED).finish(), true),
-        other => return Err(format!("the token has no `{other}` question")),
-    };
-    let chain = node.net.chain();
-    let outcome = chain
-        .spells
-        .dry_run(
-            node.net.token(),
-            Address::ZERO,
-            chain.next_slot(),
-            coven_chain::DEMO_GAS,
-            &input,
-        )
-        .map_err(|e| e.to_string())?;
-    let bytes = outcome.result.map_err(|e| e.to_string())?;
-    let value = if is_flag {
-        (bytes.first().copied().unwrap_or(0) != 0).to_string()
-    } else {
-        Reader::new(&bytes)
-            .amount()
-            .map_err(|e| e.to_string())?
-            .to_string()
-    };
-    Ok(Obj::new()
-        .flag("ok", true)
-        .str("value", &value)
-        .num("gas", outcome.gas_used)
-        .finish())
 }
 
 fn rotate(node: &mut Node, request: &Request) -> Reply {
@@ -280,10 +153,40 @@ fn wallet(node: &mut Node, request: &Request) -> Reply {
     ))
 }
 
+/// Calls where the node would sign with a key it holds, or change how it
+/// runs. A public node answers none of them (see `http::Access`).
+fn signs_for_someone(request: &Request) -> bool {
+    let quote = request.param("quote") == Some("1");
+    matches!(
+        request.path.as_str(),
+        "/api/send"
+            | "/api/rotate"
+            | "/api/join"
+            | "/api/leave"
+            | "/api/wallet"
+            | "/api/control"
+            | "/api/space/create"
+            | "/api/space/update"
+            | "/api/streams/send"
+            | "/api/media/send"
+            | "/api/spell/send"
+    ) || (request.path == "/api/space/set" && !quote)
+}
+
 fn faucet(node: &mut Node, request: &Request) -> Reply {
     let to = account(node, need(request, "to")?)?;
+    // On a public node, one tap per visitor per `FAUCET_IP_MINUTES`, as well
+    // as the chain's own cooldown per address: addresses are free to make.
+    let visitor = if super::http::access().public {
+        Some(node.faucet_gate(request.client)?)
+    } else {
+        None
+    };
     node.net.faucet(to).map_err(|e| e.to_string())?;
-    done("the faucet is sending Esbat, Sabbat and tokens")
+    if let Some(who) = visitor {
+        node.faucet_used(who);
+    }
+    done("the faucet is sending Esbat and Sabbat")
 }
 
 /// A transaction signed elsewhere, as hex in the body. Nothing is trusted
@@ -302,6 +205,45 @@ fn submit(node: &mut Node, request: &Request) -> Reply {
         .str("message", "queued: it lands in the next block")
         .str("sender", &sender.to_string())
         .num("next_nonce", node.net.next_nonce_of(sender))
+        .finish())
+}
+
+/// Gas for a deployed spell's setup call, unless the page asks for more.
+const DEPLOY_GAS: u64 = 200_000;
+
+/// `POST /api/deploy/quote?from=0x…&salt=N` with the Wasm as hex in the body:
+/// what deploying it would cost at most, and the address it would get. The
+/// wallet extension signs the deploy itself (`wallet.deploy`).
+fn deploy_quote(node: &Node, request: &Request) -> Reply {
+    let from = account(node, need(request, "from")?)?;
+    let salt: u64 = need(request, "salt")?
+        .parse()
+        .map_err(|_| "salt is a whole number".to_string())?;
+    let text = std::str::from_utf8(&request.body)
+        .map_err(|_| "the body must be the Wasm as hex".to_string())?;
+    let wasm = unhex(text.trim().trim_start_matches("0x"))?;
+    if wasm.len() < 8 || &wasm[..4] != b"\0asm" {
+        return Err("that is not a WebAssembly file (it should start with \\0asm)".to_string());
+    }
+    let gas_limit = request
+        .param("gas")
+        .and_then(|g| g.parse().ok())
+        .unwrap_or(DEPLOY_GAS)
+        .min(coven_chain::MAX_TX_GAS);
+    let body = Body::Deploy {
+        salt,
+        gas_limit,
+        wasm: wasm.clone(),
+        init: Vec::new(),
+    };
+    let spell = coven_chain::spell_address(from, salt, &coven_chain::wasm_code_hash(&wasm));
+    Ok(Obj::new()
+        .flag("ok", true)
+        .num("bytes", wasm.len() as u64)
+        .num("gas_limit", gas_limit)
+        .big("fee_cap", fee_cap(&body))
+        .str("spell", &spell.to_string())
+        .flag("exists", node.net.chain().spells.contains(spell))
         .finish())
 }
 
@@ -366,12 +308,12 @@ fn control(node: &mut Node, request: &Request) -> Reply {
 }
 
 // ── Reading inputs ──────────────────────────────────────────────────────
-fn need<'a>(request: &'a Request, key: &str) -> Result<&'a str, String> {
+pub(super) fn need<'a>(request: &'a Request, key: &str) -> Result<&'a str, String> {
     request.param(key).ok_or_else(|| format!("missing `{key}`"))
 }
 
 /// The sending account: a name, lowercased, that the devnet holds a key for.
-fn sender(node: &Node, request: &Request) -> Result<String, String> {
+pub(super) fn sender(node: &Node, request: &Request) -> Result<String, String> {
     let name = need(request, "from")?.to_ascii_lowercase();
     match node.net.address_of(&name) {
         Some(_) => Ok(name),
@@ -380,7 +322,7 @@ fn sender(node: &Node, request: &Request) -> Result<String, String> {
 }
 
 /// An account by name or by `0x` address.
-fn account(node: &Node, text: &str) -> Result<Address, String> {
+pub(super) fn account(node: &Node, text: &str) -> Result<Address, String> {
     if let Some(hex) = text.strip_prefix("0x") {
         return parse_address(hex);
     }
@@ -399,10 +341,6 @@ pub fn parse_address(hex: &str) -> Result<Address, String> {
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
         .collect();
     Address::from_slice(&bytes.map_err(|_| bad())?).ok_or_else(bad)
-}
-
-fn tokens(request: &Request) -> Result<u128, String> {
-    parse_tokens(need(request, "amount")?)
 }
 
 /// A whole number of coins, more than zero.
@@ -449,46 +387,6 @@ pub fn parse_sabbat(text: &str) -> Result<u128, String> {
     Ok(amount)
 }
 
-/// Token amounts like `12`, `12.5` or `0.000000001`: up to 9 decimals.
-pub fn parse_tokens(text: &str) -> Result<u128, String> {
-    let text = text.trim();
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-    let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
-    if whole.is_empty() && fraction.is_empty() || !digits(whole) || !digits(fraction) {
-        return Err(format!("`{text}` is not an amount of {SYMBOL}"));
-    }
-    if fraction.len() > usize::from(DECIMALS) {
-        return Err(format!("{SYMBOL} has at most {DECIMALS} decimal places"));
-    }
-    let padded = format!("{fraction:0<width$}", width = usize::from(DECIMALS));
-    let too_big = || "that amount is too large".to_string();
-    let whole: u128 = if whole.is_empty() {
-        0
-    } else {
-        whole.parse().map_err(|_| too_big())?
-    };
-    let fraction: u128 = padded.parse().map_err(|_| too_big())?;
-    let amount = whole
-        .checked_mul(TOKEN_UNIT)
-        .and_then(|w| w.checked_add(fraction))
-        .ok_or_else(too_big)?;
-    if amount == 0 {
-        return Err("the amount must be more than zero".to_string());
-    }
-    Ok(amount)
-}
-
-/// `12.5 MTK`, for messages.
-fn show_tokens(amount: u128) -> String {
-    let (whole, fraction) = (amount / TOKEN_UNIT, amount % TOKEN_UNIT);
-    if fraction == 0 {
-        format!("{whole} {SYMBOL}")
-    } else {
-        let fraction = format!("{fraction:09}");
-        format!("{whole}.{} {SYMBOL}", fraction.trim_end_matches('0'))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,34 +412,5 @@ mod tests {
         assert!(parse_sabbat("").is_err());
         assert!(parse_sabbat("-1").is_err());
         assert!(parse_sabbat("99999999999999999999999999999999999999999").is_err());
-    }
-
-    #[test]
-    fn tokens_take_up_to_nine_decimals() {
-        assert_eq!(parse_tokens("12"), Ok(12 * TOKEN_UNIT));
-        assert_eq!(parse_tokens("12.5"), Ok(12_500_000_000));
-        assert_eq!(parse_tokens(".5"), Ok(500_000_000));
-        assert_eq!(parse_tokens("0.000000001"), Ok(1));
-        assert!(parse_tokens("0.0000000001").is_err());
-        assert!(parse_tokens("0").is_err());
-        assert!(parse_tokens("1e3").is_err());
-        assert!(parse_tokens("").is_err());
-        assert!(parse_tokens(".").is_err());
-        assert!(parse_tokens("99999999999999999999999999999999999999999").is_err());
-    }
-
-    #[test]
-    fn token_amounts_read_back() {
-        assert_eq!(show_tokens(12_500_000_000), "12.5 MTK");
-        assert_eq!(show_tokens(3 * TOKEN_UNIT), "3 MTK");
-        assert_eq!(show_tokens(1), "0.000000001 MTK");
-    }
-
-    #[test]
-    fn addresses_need_forty_hex_digits() {
-        let ok = "ab".repeat(20);
-        assert!(parse_address(&ok).is_ok());
-        assert!(parse_address("abcd").is_err());
-        assert!(parse_address(&"zz".repeat(20)).is_err());
     }
 }

@@ -1,0 +1,12 @@
+{
+  "name": "coven-site",
+  "private": true,
+  "description": "Coven's website: the landing page, the Grimoire (built from ../docs) and the app (from ../crates/coven/web), wired to a public node.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "marked": "^15.0.0"
+  }
+}

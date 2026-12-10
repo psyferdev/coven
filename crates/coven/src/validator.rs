@@ -17,7 +17,7 @@
 //!   never overwrites either: if one exists it stops and says which.
 //! - `--first-slot` is the slot the vote key starts voting. A founder of a
 //!   new chain uses 0 (the default). A later seat must start on a new moon
-//!   (a multiple of 32 slots, `SLOTS_PER_MOON`; see `lunar.rs`).
+//!   (a multiple of 2,664 slots, `SLOTS_PER_MOON`; see `lunar.rs`).
 //! - The identity seed is not encrypted and has no recovery phrase yet. For
 //!   a validator that holds a real bond that has to change before launch.
 //! - What is NOT built: running a validator process on its own machine. The

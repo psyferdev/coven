@@ -11,23 +11,28 @@
 //   mainnet rehearsal has no faucet. "chain" accounts (the faucet, the
 //   rehearsal's allocation pools) belong to the chain: they are shown, but
 //   nobody sends from them by hand.
-// - The MetaMask section is the only place a key is NOT held by the node: the
-//   Coven Snap signs, this page submits (see snap.js).
+// - Two kinds of account keep their key away from the node: Coven Wallet's
+//   (the browser extension; wallet.js, wallet-panel.js) and MetaMask's (the
+//   Coven Snap signs, this page submits; see snap.js). Those are the only
+//   kinds a public node accepts. This page itself never holds a key.
 // - Sabbat is shown with its 6 decimals; Esbat is a whole number.
 
 import { h, fill } from "./dom.js";
 import { group, tokens, short } from "./format.js";
 import * as snap from "./snap.js";
+import { mountWalletPanel } from "./wallet-panel.js";
 
 export const title = "Accounts";
 
 export function lede(state) {
+  if (state.public) return "Your account lives in Coven Wallet, the browser extension: connect it here to send and sign. Everyone else on the chain is listed below.";
   const wallets = state.wallets.length;
   return `${state.validators.length} validators and ${wallets} ${wallets === 1 ? "wallet" : "wallets"}. Pick one to send from, or make a wallet of your own.`;
 }
 
 let parts = null;
 let mm = { address: null, info: null, busy: false, slot: -1 };
+let updateWallet = null;
 
 export function mount(root, ctx) {
   parts = {
@@ -79,17 +84,18 @@ export function mount(root, ctx) {
       refreshMetaMask(ctx);
     }
   });
+  updateWallet = mountWalletPanel(root, ctx);
   root.append(
     h("section", { class: "sec" },
       h("header", {}, h("h2", {}, "MetaMask")),
       parts.mmNote, parts.mmConnect, parts.mmPanel),
-    h("section", { class: "sec" },
-      h("header", {}, h("h2", {}, "Make a wallet")),
+    h("section", { class: "sec devnet-only" },
+      h("header", {}, h("h2", {}, "Make a devnet wallet"), h("p", {}, "held by this node, for trying things")),
       h("form", { class: "form", on: { submit: make } },
         h("div", { class: "field" }, h("label", { for: "wallet-name" }, "Name"), parts.name),
         h("button", { class: "btn primary", type: "submit" }, "Make wallet")),
       parts.note),
-    h("section", { class: "sec" }, h("header", {}, h("h2", {}, "Everyone")), parts.list),
+    h("section", { class: "sec" }, h("header", {}, h("h2", {}, "Everyone on this devnet")), parts.list),
   );
 }
 
@@ -148,6 +154,7 @@ function showMetaMask(state) {
 }
 
 export function update(state, ctx) {
+  updateWallet(state);
   showMetaMask(state);
   if (mm.address && mm.slot !== state.slot) {
     mm.slot = state.slot; // balances only change when a slot lands
@@ -155,7 +162,7 @@ export function update(state, ctx) {
   }
   const p = state.params;
   const faucet = p.faucet
-    ? `The faucet gives ${group(p.faucet_coins)} ${state.coin.symbol}, ${tokens(p.faucet_sabbat, state.main_coin.decimals)} ${state.main_coin.symbol} and ${tokens(p.faucet_tokens, state.token.decimals)} ${state.token.symbol} once every ${group(p.faucet_cooldown)} slots per address.`
+    ? `The faucet gives ${group(p.faucet_coins)} ${state.coin.symbol} and ${tokens(p.faucet_sabbat, state.main_coin.decimals)} ${state.main_coin.symbol} once every ${group(p.faucet_cooldown)} slots per address.`
     : `There is no faucet on the mainnet: ${state.main_coin.symbol} and ${state.coin.symbol} come from the genesis allocation and from rewards.`;
   parts.note.textContent = `Names are 1 to 16 letters, digits, - or _. A wallet starts empty. ${faucet} You can make up to ${p.max_wallets}.`;
   const everyone = [...state.validators, ...state.wallets];
@@ -174,12 +181,12 @@ function row(account, state, ctx) {
       h("div", { class: "figures" },
         h("span", { class: "gold" }, h("b", { class: "gold" }, tokens(account.sabbat, state.main_coin.decimals, state.main_coin.decimals)), ` ${state.main_coin.symbol}`),
         h("span", {}, h("b", {}, group(account.coins)), ` ${state.coin.symbol}`),
-        h("span", {}, h("b", {}, tokens(account.tokens, state.token.decimals)), ` ${state.token.symbol}`),
         h("span", {}, h("b", {}, account.nonce), account.nonce === 1 ? " transaction sent" : " transactions sent")),
       h("div", { class: "addr", title: account.address }, short(account.address), " ",
-        h("button", { class: "tablelink", type: "button", on: { click: () => copy(account.address, ctx) } }, "Copy address"))),
+        h("button", { class: "tablelink", type: "button", on: { click: () => copy(account.address, ctx) } }, "Copy address"),
+        h("a", { class: "tablelink", href: `#/explorer/address/${encodeURIComponent(account.address)}` }, "History"))),
     h("div", { style: "display:flex;gap:.4rem;flex-wrap:wrap;justify-content:flex-end" },
-      isChain ? null : h("button", { class: "btn small", type: "button", on: { click: () => ctx.openSend({ from: account.name }) } }, "Send"),
+      isChain ? null : h("button", { class: "btn small devnet-only", type: "button", on: { click: () => ctx.openSend({ from: account.name }) } }, "Send"),
       isWallet ? faucetButton(account, state, ctx) : null,
       isWallet ? seatButton(account, state, ctx) : null));
 }
@@ -189,7 +196,7 @@ function faucetButton(account, state, ctx) {
   const wait = account.faucet_ready_at ? account.faucet_ready_at - state.slot : 0;
   const off = !state.params.faucet;
   const label = wait > 0 ? `Faucet in ${wait} slots` : "Ask the faucet";
-  return h("button", { class: "btn small", type: "button", disabled: off || wait > 0, title: off ? "The mainnet has no faucet" : "", on: { click: () => ctx.act("faucet", { to: account.name }) } }, label);
+  return h("button", { class: "btn small devnet-only", type: "button", disabled: off || wait > 0, title: off ? "The mainnet has no faucet" : "", on: { click: () => ctx.act("faucet", { to: account.name }) } }, label);
 }
 
 /** A wallet can apply once it holds the bond; the chain then locks it. */
@@ -197,7 +204,7 @@ function seatButton(account, state, ctx) {
   const bond = state.seats.bond;
   const short = BigInt(account.coins) < BigInt(bond);
   const busy = applying(account, state);
-  return h("button", { class: "btn small", type: "button", disabled: short || busy, title: short ? `A seat needs ${group(bond)} ${state.coin.symbol}` : "", on: { click: () => ctx.act("join", { name: account.name }) } },
+  return h("button", { class: "btn small devnet-only", type: "button", disabled: short || busy, title: short ? `A seat needs ${group(bond)} ${state.coin.symbol}` : "", on: { click: () => ctx.act("join", { name: account.name }) } },
     busy ? "Applying" : "Take a seat");
 }
 

@@ -18,11 +18,15 @@
 //!   the pointers and lengths it passes; nothing here trusts them. A bad
 //!   pointer is a `Trap`, an oversize length is `ValueTooLarge` or `BadInput`.
 //! - The `Linker` is built for each call, because it names the `Host` type
-//!   and that type borrows the call's `Context`. It is nine small inserts;
+//!   and that type borrows the call's `Context`. It is a few dozen small inserts;
 //!   if profiling ever shows it, this is where to look.
 
-use crate::settings::{EXPORT_MEMORY, IMPORT_MODULE, MAX_EVENT_LEN, MAX_KEY_LEN, MAX_OUTPUT_LEN};
-use coven_spells::{Context, Error, Event, ADDRESS_LEN, MAX_VALUE_LEN};
+use crate::settings::{
+    EXPORT_MEMORY, IMPORT_MODULE, MAX_EVENT_LEN, MAX_INPUT_LEN, MAX_KEY_LEN, MAX_OUTPUT_LEN,
+};
+use coven_spells::{
+    Address, Asset, Context, Error, Event, HashKind, ADDRESS_LEN, MAX_VALUE_ITEMS, MAX_VALUE_LEN,
+};
 use std::fmt;
 use wasmi::errors::{HostError, LinkerError};
 use wasmi::ValType;
@@ -34,6 +38,8 @@ pub(crate) struct Host<'c, 's> {
     pub ctx: &'c mut Context<'s>,
     pub input: &'c [u8],
     pub output: Vec<u8>,
+    /// What the last `call` returned (`return_len` / `return_read`).
+    pub returned: Vec<u8>,
     pub limits: StoreLimits,
 }
 
@@ -66,10 +72,10 @@ type Env<'a, 'c, 's> = Caller<'a, Host<'c, 's>>;
 
 // ── Wiring ──────────────────────────────────────────────────────────────
 
-/// The nine imports: name, parameter types, result types. `Vm::load` checks a
+/// The imports: name, parameter types, result types. `Vm::load` checks a
 /// spell's imports against this table, so a spell that asks for anything else,
 /// or the right name with the wrong signature, never gets to run. Keep it in
-/// step with `linker` below (a test instantiates a spell using all nine).
+/// step with `linker` below (`tests/host.rs` loads a spell importing all of them).
 pub(crate) const IMPORTS: &[(&str, &[ValType], &[ValType])] = &[
     ("caller", &[ValType::I32], &[]),
     ("slot", &[], &[ValType::I64]),
@@ -80,9 +86,51 @@ pub(crate) const IMPORTS: &[(&str, &[ValType], &[ValType])] = &[
     ("storage_set", &[ValType::I32; 4], &[]),
     ("storage_delete", &[ValType::I32; 2], &[]),
     ("emit", &[ValType::I32; 2], &[]),
+    // ── The world outside the spell (see coven_spells::world) ───────────
+    ("me", &[ValType::I32], &[]),
+    ("origin", &[ValType::I32], &[]),
+    ("value_count", &[], &[ValType::I32]),
+    ("value_read", &[ValType::I32], &[]),
+    ("balance", &[ValType::I32, ValType::I64, ValType::I32], &[]),
+    ("transfer", &[ValType::I32, ValType::I64, ValType::I32], &[]),
+    (
+        "call",
+        &[
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I64,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+        ],
+        &[ValType::I32],
+    ),
+    ("return_len", &[], &[ValType::I32]),
+    ("return_read", &[ValType::I32], &[]),
+    (
+        "deploy",
+        &[
+            ValType::I32,
+            ValType::I64,
+            ValType::I32,
+            ValType::I32,
+            ValType::I64,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+        ],
+        &[ValType::I32],
+    ),
+    ("code_of", &[ValType::I32, ValType::I32], &[ValType::I32]),
+    ("hash", &[ValType::I32; 4], &[]),
+    ("verify", &[ValType::I32; 5], &[ValType::I32]),
 ];
 
-/// A linker holding exactly the nine `coven` imports and nothing else. A
+/// Bytes per coin in a value list: asset id (u64) then amount (u128), big-endian.
+const VALUE_ITEM_LEN: usize = 24;
+
+/// A linker holding exactly the `coven` imports and nothing else. A
 /// spell that imports anything more cannot be instantiated.
 pub(crate) fn linker<'c, 's>(engine: &Engine) -> Result<Linker<Host<'c, 's>>, LinkerError> {
     let mut linker = Linker::new(engine);
@@ -175,7 +223,223 @@ pub(crate) fn linker<'c, 's>(engine: &Engine) -> Result<Linker<Host<'c, 's>>, Li
             Ok(())
         })
     })?;
+
+    // ── The world outside the spell ─────────────────────────────────────
+    linker.func_wrap(m, "me", |mut env: Env<'_, 'c, 's>, out: u32| {
+        guard(&mut env, |env| {
+            let me = env.data().ctx.me();
+            write_memory(env, out, &me.0)
+        })
+    })?;
+    linker.func_wrap(m, "origin", |mut env: Env<'_, 'c, 's>, out: u32| {
+        guard(&mut env, |env| {
+            let origin = env.data().ctx.origin();
+            write_memory(env, out, &origin.0)
+        })
+    })?;
+    linker.func_wrap(m, "value_count", |mut env: Env<'_, 'c, 's>| {
+        guard(&mut env, |env| Ok(env.data().ctx.values().len() as u32))
+    })?;
+    linker.func_wrap(m, "value_read", |mut env: Env<'_, 'c, 's>, out: u32| {
+        guard(&mut env, |env| {
+            let mut bytes = Vec::new();
+            for (asset, amount) in env.data().ctx.values() {
+                bytes.extend_from_slice(&asset.0.to_be_bytes());
+                bytes.extend_from_slice(&amount.to_be_bytes());
+            }
+            write_memory(env, out, &bytes)
+        })
+    })?;
+    linker.func_wrap(
+        m,
+        "balance",
+        |mut env: Env<'_, 'c, 's>, who: u32, asset: u64, out: u32| {
+            guard(&mut env, |env| {
+                let who = read_address(env, who)?;
+                let amount = env.data().ctx.balance(who, Asset(asset))?;
+                write_memory(env, out, &amount.to_be_bytes())
+            })
+        },
+    )?;
+    linker.func_wrap(
+        m,
+        "transfer",
+        |mut env: Env<'_, 'c, 's>, to: u32, asset: u64, amount: u32| {
+            guard(&mut env, |env| {
+                let to = read_address(env, to)?;
+                let amount = read_u128(env, amount)?;
+                env.data_mut().ctx.transfer(to, Asset(asset), amount)?;
+                Ok(())
+            })
+        },
+    )?;
+    linker.func_wrap(
+        m,
+        "call",
+        |mut env: Env<'_, 'c, 's>,
+         spell: u32,
+         input_ptr: u32,
+         input_len: u32,
+         gas: u64,
+         value_ptr: u32,
+         value_count: u32,
+         read_only: u32| {
+            guard(&mut env, |env| {
+                if input_len as usize > MAX_INPUT_LEN {
+                    return Err(Error::BadInput.into());
+                }
+                let spell = read_address(env, spell)?;
+                let input = read_memory(env, input_ptr, input_len)?;
+                let value = read_value(env, value_ptr, value_count)?;
+                let ctx = &mut env.data_mut().ctx;
+                let result = if read_only != 0 {
+                    ctx.view_call(spell, &input, gas)
+                } else {
+                    ctx.call(spell, &input, gas, &value)
+                };
+                Ok(match result {
+                    Ok(output) => {
+                        env.data_mut().returned = output;
+                        0
+                    }
+                    Err(error) => {
+                        env.data_mut().returned = Vec::new();
+                        i32::from(error.code())
+                    }
+                })
+            })
+        },
+    )?;
+    linker.func_wrap(m, "return_len", |mut env: Env<'_, 'c, 's>| {
+        guard(&mut env, |env| Ok(env.data().returned.len() as u32))
+    })?;
+    linker.func_wrap(m, "return_read", |mut env: Env<'_, 'c, 's>, out: u32| {
+        guard(&mut env, |env| {
+            let returned = env.data().returned.clone();
+            write_memory(env, out, &returned)
+        })
+    })?;
+    linker.func_wrap(
+        m,
+        "deploy",
+        |mut env: Env<'_, 'c, 's>,
+         code: u32,
+         salt: u64,
+         init_ptr: u32,
+         init_len: u32,
+         gas: u64,
+         value_ptr: u32,
+         value_count: u32,
+         out: u32| {
+            guard(&mut env, |env| {
+                if init_len as usize > MAX_INPUT_LEN {
+                    return Err(Error::BadInput.into());
+                }
+                let code: [u8; 32] = read_memory(env, code, 32)?
+                    .try_into()
+                    .map_err(|_| Error::Trap)?;
+                let init = read_memory(env, init_ptr, init_len)?;
+                let value = read_value(env, value_ptr, value_count)?;
+                match env.data_mut().ctx.deploy(code, salt, &init, gas, &value) {
+                    Ok(address) => {
+                        write_memory(env, out, &address.0)?;
+                        Ok(0)
+                    }
+                    Err(error) => Ok(i32::from(error.code())),
+                }
+            })
+        },
+    )?;
+    linker.func_wrap(
+        m,
+        "code_of",
+        |mut env: Env<'_, 'c, 's>, spell: u32, out: u32| {
+            guard(&mut env, |env| {
+                let spell = read_address(env, spell)?;
+                match env.data().ctx.code_of(spell)? {
+                    Some(code) => {
+                        write_memory(env, out, &code)?;
+                        Ok(1)
+                    }
+                    None => Ok(0),
+                }
+            })
+        },
+    )?;
+    linker.func_wrap(
+        m,
+        "hash",
+        |mut env: Env<'_, 'c, 's>, kind: u32, ptr: u32, len: u32, out: u32| {
+            guard(&mut env, |env| {
+                let kind = HashKind::from_id(kind).ok_or(Error::BadInput)?;
+                if len as usize > MAX_HASH_INPUT {
+                    return Err(Error::BadInput.into());
+                }
+                let data = read_memory(env, ptr, len)?;
+                let digest = env.data().ctx.hash(kind, &data)?;
+                write_memory(env, out, &digest)
+            })
+        },
+    )?;
+    linker.func_wrap(
+        m,
+        "verify",
+        |mut env: Env<'_, 'c, 's>,
+         sig_ptr: u32,
+         sig_len: u32,
+         msg_ptr: u32,
+         msg_len: u32,
+         out: u32| {
+            guard(&mut env, |env| {
+                if sig_len as usize > MAX_SIGNATURE_LEN || msg_len as usize > MAX_HASH_INPUT {
+                    return Err(Error::BadInput.into());
+                }
+                let signature = read_memory(env, sig_ptr, sig_len)?;
+                let message = read_memory(env, msg_ptr, msg_len)?;
+                match env.data().ctx.verify(&signature, &message)? {
+                    Some(signer) => {
+                        write_memory(env, out, &signer.0)?;
+                        Ok(1)
+                    }
+                    None => Ok(0),
+                }
+            })
+        },
+    )?;
     Ok(linker)
+}
+
+/// Most bytes one `hash` or `verify` reads (a whole spell input's worth and more).
+const MAX_HASH_INPUT: usize = 64 * 1024;
+/// Most bytes of a signature in wire format (an ML-DSA-87 one is under 7 KB).
+const MAX_SIGNATURE_LEN: usize = 8 * 1024;
+
+fn read_address(env: &mut Env<'_, '_, '_>, ptr: u32) -> Result<Address, Fail> {
+    let bytes = read_memory(env, ptr, ADDRESS_LEN as u32)?;
+    Ok(Address(bytes.try_into().map_err(|_| Error::Trap)?))
+}
+
+fn read_u128(env: &mut Env<'_, '_, '_>, ptr: u32) -> Result<u128, Fail> {
+    let bytes = read_memory(env, ptr, 16)?;
+    Ok(u128::from_be_bytes(
+        bytes.try_into().map_err(|_| Error::Trap)?,
+    ))
+}
+
+/// A list of coins in guest memory (`VALUE_ITEM_LEN` bytes each).
+fn read_value(env: &mut Env<'_, '_, '_>, ptr: u32, count: u32) -> Result<Vec<(Asset, u128)>, Fail> {
+    if count as usize > MAX_VALUE_ITEMS {
+        return Err(Error::BadInput.into());
+    }
+    let bytes = read_memory(env, ptr, count * VALUE_ITEM_LEN as u32)?;
+    Ok(bytes
+        .chunks_exact(VALUE_ITEM_LEN)
+        .map(|item| {
+            let asset = u64::from_be_bytes(item[..8].try_into().expect("8 bytes"));
+            let amount = u128::from_be_bytes(item[8..].try_into().expect("16 bytes"));
+            (Asset(asset), amount)
+        })
+        .collect())
 }
 
 /// What `storage_get` returns when the key has no value.

@@ -32,7 +32,7 @@ pub const MAX_OUTPUT_LEN: usize = 1024;
 /// addresses, so this is generous.
 pub(crate) const MAX_KEY_LEN: usize = 512;
 /// Longest encoded event, in bytes. The biggest real one is under 80.
-pub(crate) const MAX_EVENT_LEN: usize = 256;
+pub(crate) const MAX_EVENT_LEN: usize = 1024;
 
 // ── Wasm execution ──────────────────────────────────────────────────────
 /// How deep calls may nest inside a spell. Going past it traps.

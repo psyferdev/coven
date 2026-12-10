@@ -82,9 +82,9 @@ fn post(node: &Node, target: &str) -> (u16, String) {
     call(node, "POST", target, &[])
 }
 
-/// Waits until `check` is true of the state, or fails after a few seconds.
+/// Waits until `check` is true of the state, or fails after half a minute.
 fn wait_for(node: &Node, what: &str, check: impl Fn(&str) -> bool) -> String {
-    for _ in 0..200 {
+    for _ in 0..600 {
         let (_, state) = get(node, "/api/state");
         if check(&state) {
             return state;
@@ -107,7 +107,6 @@ fn the_page_and_the_state_are_served() {
         "\"alice\"",
         "\"moon\":{",
         "\"symbol\":\"ESBT\"",
-        "\"symbol\":\"MTK\"",
         "\"symbol\":\"SBBT\"",
         "\"network\":\"testnet\"",
         "\"upcoming\":[",
@@ -149,7 +148,7 @@ fn a_wallet_can_be_made_funded_and_can_send() {
     assert_eq!(status, 200, "{body}");
     let state = wait_for(&node, "the faucet payment", |s| {
         s.contains("\"name\":\"mina\",\"kind\":\"wallet\"")
-            && field(s, "mina", "tokens") == "100000000000"
+            && field(s, "mina", "sabbat") == "100000000"
     });
     assert_eq!(field(&state, "mina", "coins"), "250");
     assert_eq!(field(&state, "mina", "sabbat"), "100000000");
@@ -161,25 +160,16 @@ fn a_wallet_can_be_made_funded_and_can_send() {
 
     let (status, body) = post(&node, "/api/send?from=mina&to=bob&amount=30");
     assert_eq!(status, 200, "{body}");
-    let (status, body) = post(
-        &node,
-        "/api/token?from=mina&method=transfer&to=carol&amount=1.5",
-    );
-    assert_eq!(status, 200, "{body}");
     // Sabbat moves too, with up to six decimals.
     let (status, body) = post(&node, "/api/send?from=mina&to=bob&amount=0.25&coin=sabbat");
     assert_eq!(status, 200, "{body}");
     let state = wait_for(&node, "the transfers", |s| {
-        field(s, "mina", "coins") == "220" && field(s, "mina", "tokens") == "98500000000"
+        field(s, "mina", "coins") == "220"
     });
     // Each transaction paid a fee in Sabbat: 100 - 0.25 sent - fees.
     let sabbat: u128 = field(&state, "mina", "sabbat").parse().expect("a number");
     assert!(sabbat < 99_750_000, "no fees were charged: {sabbat}");
     assert!(sabbat > 99_000_000, "fees were far too large: {sabbat}");
-
-    let (status, body) = get(&node, "/api/query?method=balance_of&who=mina");
-    assert_eq!(status, 200);
-    assert!(body.contains("\"value\":\"98500000000\""), "{body}");
 }
 
 #[test]
@@ -218,7 +208,6 @@ fn mistakes_are_explained_not_crashed_on() {
         ("/api/send?from=alice&to=bob&amount=1.5", "whole number"),
         ("/api/send?from=alice&to=bob", "missing `amount`"),
         ("/api/send?from=alice&to=0x12&amount=1", "40 hex digits"),
-        ("/api/token?from=alice&method=melt", "no `melt` call"),
         ("/api/wallet?name=has%20space", "not usable"),
         ("/api/rotate?validator=nobody", "validator"),
     ] {
@@ -314,16 +303,16 @@ fn the_event_stream_pings_when_slots_play() {
 #[test]
 fn a_wallet_can_take_a_seat_and_give_it_up() {
     // The real unbonding is 3 days; `--unbond-moons 0` lets the test see it end.
-    let node = start(&["--unbond-moons", "0"]);
+    // A moon is 2,664 slots and seats only change on a new moon, so the node
+    // plays as fast as it can (about 4 ms a slot) to get there in seconds.
+    let node = start(&["--unbond-moons", "0", "--pace", "1"]);
     post(&node, "/api/wallet?name=mina");
 
     // A seat costs 200 ESBT (`SEAT_BOND`) and one faucet tap gives 250.
     let (status, body) = post(&node, "/api/faucet?to=mina");
     assert_eq!(status, 200, "{body}");
     wait_for(&node, "the faucet payment", |s| {
-        field(s, "mina", "coins") == "250"
-            && field(s, "mina", "tokens") == "100000000000"
-            && field(s, "mina", "sabbat") == "100000000"
+        field(s, "mina", "coins") == "250" && field(s, "mina", "sabbat") == "100000000"
     });
 
     let (status, body) = post(&node, "/api/join?name=mina");
@@ -351,67 +340,657 @@ fn a_wallet_can_take_a_seat_and_give_it_up() {
     // At the next new moon the seat closes and the bond is back in the balance.
     // (The `leaving` state in between can be over in a blink, so it is not
     // waited for: the slot history keeps the leave and the release.)
+    // The slot history keeps only the last few hundred slots and a moon is
+    // thousands, so the leave line is caught as soon as it appears.
+    wait_for(&node, "the leave to land", |s| {
+        s.contains("will leave the circle at the new moon")
+    });
     let state = wait_for(&node, "the seat to close", |s| {
         s.contains("\"status\":\"left\"")
     });
-    assert!(
-        state.contains("will leave the circle at the new moon"),
-        "{state}"
-    );
     assert!(
         state.contains("\"released\":[{\"who\":\"mina\",\"amount\":\"200\"}]"),
         "{state}"
     );
 }
 
-#[test]
-fn the_token_can_run_as_wasm() {
-    // Needs the compiled guest (see `guests/managed-token`). Without it this
-    // SKIPS loudly; COVEN_REQUIRE_WASM=1 makes that a failure.
-    let default = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "../../guests/managed-token/target/wasm32-unknown-unknown/release/managed_token_guest.wasm",
-    );
-    let path = std::env::var("COVEN_GUEST_WASM")
-        .map(std::path::PathBuf::from)
-        .unwrap_or(default);
-    if !path.exists() {
-        let required = std::env::var("COVEN_REQUIRE_WASM").is_ok_and(|v| v == "1");
-        assert!(
-            !required,
-            "COVEN_REQUIRE_WASM=1 but {} is missing",
-            path.display()
-        );
-        let _ = writeln!(
-            std::io::stderr(),
-            "\n*** WASM SERVE TEST SKIPPED: no compiled guest at {} ***\n",
-            path.display()
-        );
-        return;
-    }
-    let node = start(&["--wasm", path.to_str().expect("a utf-8 path")]);
-
-    // The spell list says it runs as Wasm, and its calls really go through.
-    let state = wait_for(&node, "the first token transfer", |s| s.contains("MTK to"));
-    assert!(state.contains(r#""runs":"wasm""#), "{state}");
-    assert!(!state.contains(r#""runs":"native""#), "{state}");
+/// The first `"key":"value"` string in `text`.
+fn first(text: &str, key: &str) -> String {
+    let needle = format!("\"{key}\":\"");
+    let from = text
+        .find(&needle)
+        .unwrap_or_else(|| panic!("no {key} in {text}"))
+        + needle.len();
+    text[from..].split('"').next().unwrap_or("").to_string()
 }
 
 #[test]
-fn a_missing_wasm_file_is_explained() {
-    let output = Command::new(env!("CARGO_BIN_EXE_coven"))
-        .args([
-            "gather",
-            "--slots",
-            "1",
-            "--wasm",
-            "/nonexistent/spell.wasm",
-        ])
-        .output()
-        .expect("coven runs");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("--wasm /nonexistent/spell.wasm"),
-        "{stderr}"
+fn the_explorer_finds_blocks_transactions_and_accounts() {
+    let node = start(&[]);
+    post(&node, "/api/wallet?name=mina");
+    post(&node, "/api/faucet?to=mina");
+    let state = wait_for(&node, "twenty slots", |s| {
+        s.contains("\"stats\":{\"slot\":2") || s.contains("\"stats\":{\"slot\":3")
+    });
+
+    // The stats are in the state every page already reads.
+    for needle in [
+        "\"observed_slot_ms\":",
+        "\"finality_permille\":",
+        "\"txs_per_block_x100\":",
+        "\"participation_permille\":",
+        "\"txs_total\":",
+    ] {
+        assert!(state.contains(needle), "missing {needle}");
+    }
+
+    // Blocks, newest first, and one of them in full.
+    let (status, blocks) = get(&node, "/api/explorer/blocks?limit=5");
+    assert_eq!(status, 200, "{blocks}");
+    assert!(blocks.contains("\"blocks\":[{"), "{blocks}");
+    let slot = blocks
+        .split("\"slot\":")
+        .nth(1)
+        .and_then(|rest| rest.split([',', '}']).next())
+        .expect("a slot")
+        .to_string();
+    let (status, block) = get(&node, &format!("/api/explorer/block?slot={slot}"));
+    assert_eq!(status, 200, "{block}");
+    for needle in ["\"txs_list\":[", "\"voters_list\":[", "\"rewards\":["] {
+        assert!(block.contains(needle), "{needle} missing in {block}");
+    }
+    // The same block by its hash.
+    let hash = first(&block, "hash");
+    let (status, again) = get(&node, &format!("/api/explorer/block?hash={hash}"));
+    assert_eq!(status, 200, "{again}");
+
+    // A transaction, found in the list and then by id.
+    let (status, txs) = get(&node, "/api/explorer/txs?limit=5");
+    assert_eq!(status, 200, "{txs}");
+    let id = first(&txs, "id");
+    let (status, one) = get(&node, &format!("/api/explorer/tx?id={id}"));
+    assert_eq!(status, 200, "{one}");
+    assert!(one.contains(&id), "{one}");
+
+    // An account by name has its balances and its history; the faucet's two
+    // payments to mina are in hers.
+    wait_for(&node, "the faucet payment", |s| {
+        field(s, "mina", "sabbat") == "100000000"
+    });
+    let (status, mina) = get(&node, "/api/explorer/address?address=mina");
+    assert_eq!(status, 200, "{mina}");
+    assert!(mina.contains("\"kind\":\"wallet\""), "{mina}");
+    assert!(mina.contains("\"tx_count\":2"), "{mina}");
+    let (_, alice) = get(&node, "/api/explorer/address?address=alice");
+    assert!(alice.contains("\"kind\":\"validator\""), "{alice}");
+    assert!(alice.contains("\"utility\":{"), "{alice}");
+
+    // The biggest holders of Sabbat.
+    let (status, holders) = get(&node, "/api/explorer/holders?coin=sabbat&limit=3");
+    assert_eq!(status, 200, "{holders}");
+    assert!(holders.contains("\"top\":[{"), "{holders}");
+
+    // What the search box understands.
+    for (q, kind) in [
+        (slot.as_str(), "block"),
+        ("mina", "address"),
+        (id.as_str(), "tx"),
+        (hash.as_str(), "block"),
+    ] {
+        let (status, found) = get(&node, &format!("/api/explorer/search?q={q}"));
+        assert_eq!(status, 200, "{q}: {found}");
+        assert!(
+            found.contains(&format!("\"kind\":\"{kind}\"")),
+            "{q}: {found}"
+        );
+    }
+    for (target, fragment) in [
+        ("/api/explorer/search?q=zzz", "nothing matches"),
+        ("/api/explorer/search?q=99999999", "no block is recorded"),
+        ("/api/explorer/block?slot=abc", "not valid"),
+        ("/api/explorer/tx?id=0x12", "not valid"),
+        (
+            "/api/explorer/address?address=nobody",
+            "not an account name",
+        ),
+        ("/api/explorer/holders?coin=gold", "not a coin"),
+        ("/api/explorer/blocks?limit=3&before=x", "not valid"),
+    ] {
+        let (status, body) = get(&node, target);
+        assert_eq!(status, 400, "{target}: {body}");
+        assert!(body.contains(fragment), "{target}: {body}");
+    }
+}
+
+/// Like `call`, with a body, and the response's headers too:
+/// `(status, headers, body)`.
+fn raw(
+    node: &Node,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", node.port)).expect("connects");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut request = format!(
+        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n",
+        node.port,
+        body.len()
     );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).expect("writes");
+    let mut text = String::new();
+    stream.read_to_string(&mut text).expect("reads");
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("a status code");
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    (status, head.to_string(), body.to_string())
+}
+
+/// A form body: `name=…&html=…`, escaped the way a browser does.
+fn form(fields: &[(&str, &str)]) -> String {
+    let escape = |text: &str| {
+        text.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                b' ' => "+".to_string(),
+                other => format!("%{other:02X}"),
+            })
+            .collect::<String>()
+    };
+    fields
+        .iter()
+        .map(|(k, v)| format!("{}={}", escape(k), escape(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+#[test]
+fn a_space_is_made_served_sandboxed_and_can_save_values() {
+    let node = start(&[]);
+    let page = form(&[
+        ("name", "Moon garden"),
+        (
+            "html",
+            "<html><head></head><body><h1>Hi & welcome</h1></body></html>",
+        ),
+        ("js", "document.title = 'garden';"),
+        ("css", "h1 { color: plum }"),
+    ]);
+
+    // The quote is a dry run: exact gas, and nothing is queued.
+    let (status, _, quote) = raw(&node, "POST", "/api/space/quote?from=alice", &[], &page);
+    assert_eq!(status, 200, "{quote}");
+    assert!(quote.contains("\"gas\":"), "{quote}");
+
+    // The chain's own accounts cannot make one.
+    let (status, _, refused) = raw(&node, "POST", "/api/space/create?from=faucet", &[], &page);
+    assert_eq!(status, 400, "{refused}");
+    assert!(refused.contains("belongs to the chain"), "{refused}");
+
+    let (status, _, made) = raw(&node, "POST", "/api/space/create?from=alice", &[], &page);
+    assert_eq!(status, 200, "{made}");
+    assert!(made.contains("\"expected_id\":1"), "{made}");
+
+    // It exists once the next block lands.
+    let mut listed = String::new();
+    for _ in 0..200 {
+        listed = get(&node, "/api/spaces").1;
+        if listed.contains("\"id\":1") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(listed.contains("\"name\":\"Moon garden\""), "{listed}");
+    assert!(listed.contains("\"count\":1"), "{listed}");
+
+    // The page: its own HTML, with the SDK, style and script linked in, and a
+    // sandbox policy that keeps it away from everything else.
+    let (status, head, html) = raw(&node, "GET", "/spaces/1/", &[], "");
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("<h1>Hi & welcome</h1>"), "{html}");
+    assert!(html.contains("/spaces-sdk.js"), "{html}");
+    assert!(html.contains("href=\"style.css\""), "{html}");
+    assert!(html.contains("src=\"app.js\""), "{html}");
+    assert!(
+        head.contains("Content-Security-Policy: sandbox allow-scripts"),
+        "{head}"
+    );
+    assert!(!head.contains("allow-same-origin"), "{head}");
+    assert!(
+        head.contains(&format!(
+            "connect-src http://127.0.0.1:{}/spaces/1/api/;",
+            node.port
+        )),
+        "{head}"
+    );
+    assert_eq!(
+        get(&node, "/spaces/1/app.js").1,
+        "document.title = 'garden';"
+    );
+    assert_eq!(get(&node, "/spaces/1/style.css").1, "h1 { color: plum }");
+    let (status, head, _) = raw(&node, "GET", "/spaces/1", &[], "");
+    assert_eq!(status, 301);
+    assert!(head.contains("Location: /spaces/1/"), "{head}");
+
+    // A sandboxed page sends `Origin: null`. It may read its own space...
+    let null = [("Origin", "null")];
+    let (status, head, info) = raw(&node, "GET", "/spaces/1/api/info", &null, "");
+    assert_eq!(status, 200, "{info}");
+    assert!(head.contains("Access-Control-Allow-Origin: *"), "{head}");
+    assert!(info.contains("\"name\":\"Moon garden\""), "{info}");
+    let (status, _, blocks) = raw(
+        &node,
+        "GET",
+        "/spaces/1/api/explorer/blocks?limit=2",
+        &null,
+        "",
+    );
+    assert_eq!(status, 200, "{blocks}");
+    assert!(blocks.contains("\"blocks\":["), "{blocks}");
+    // ...and nothing else: no writes, no node state.
+    for (method, target) in [
+        ("POST", "/api/send?from=alice&to=bob&amount=1"),
+        ("POST", "/api/space/set?from=alice&id=1&key=k&value=v"),
+        ("GET", "/api/state"),
+        ("POST", "/spaces/1/api/info"),
+    ] {
+        let (status, _, body) = raw(&node, method, target, &null, "");
+        assert_eq!(status, 403, "{method} {target}: {body}");
+    }
+
+    // Saving a value (the front end does this after the visitor approves).
+    let (status, _, saved) = raw(
+        &node,
+        "POST",
+        "/api/space/set?from=bob&id=1&key=note&value=blessed+be",
+        &[],
+        "",
+    );
+    assert_eq!(status, 200, "{saved}");
+    let mut read = String::new();
+    for _ in 0..200 {
+        read = get(&node, "/spaces/1/api/kv?key=note&who=bob").1;
+        if read.contains("\"exists\":true") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(read.contains("\"value\":\"blessed be\""), "{read}");
+    // Alice's shelf is her own: bob's note is not on it.
+    let (_, alices) = get(&node, "/spaces/1/api/kv?key=note");
+    assert!(alices.contains("\"exists\":false"), "{alices}");
+
+    // Only the owner may change it (the dry run says so before anything is sent).
+    let (status, _, theft) = raw(&node, "POST", "/api/space/update?from=bob&id=1", &[], &page);
+    assert_eq!(status, 400, "{theft}");
+    assert!(theft.contains("only the owner"), "{theft}");
+
+    // Mistakes are explained.
+    let too_big = form(&[("name", "big"), ("html", &"a".repeat(140_000))]);
+    for (target, body, fragment) in [
+        (
+            "/api/space/create?from=alice",
+            too_big.as_str(),
+            "at most 128 KB",
+        ),
+        (
+            "/api/space/create?from=alice",
+            "name=x&html=",
+            "add some HTML",
+        ),
+        (
+            "/api/space/create?from=alice",
+            "html=%3Cp%3E",
+            "give the space a name",
+        ),
+        (
+            "/api/space/set?from=bob&id=9&key=k&value=v",
+            "",
+            "no such space",
+        ),
+    ] {
+        let (status, _, body) = raw(&node, "POST", target, &[], body);
+        assert_eq!(status, 400, "{target}: {body}");
+        assert!(body.contains(fragment), "{target}: {body}");
+    }
+    assert_eq!(get(&node, "/spaces/9/").0, 404);
+    assert_eq!(get(&node, "/spaces/abc/").0, 404);
+    assert_eq!(get(&node, "/spaces/1/nope").0, 404);
+}
+
+#[test]
+fn a_node_with_a_data_directory_picks_up_where_it_left_off() {
+    let dir = std::env::temp_dir().join(format!("coven-serve-data-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.to_str().expect("a path");
+
+    let node = start(&["--data", data]);
+    post(&node, "/api/wallet?name=mina");
+    post(&node, "/api/faucet?to=mina");
+    let page = form(&[("name", "kept"), ("html", "<p>still here</p>")]);
+    let (status, _, made) = raw(&node, "POST", "/api/space/create?from=alice", &[], &page);
+    assert_eq!(status, 200, "{made}");
+    let before = wait_for(&node, "the faucet payment", |s| {
+        field(s, "mina", "sabbat") == "100000000"
+    });
+    let slot_before: u64 = before
+        .split("\"slot\":")
+        .nth(1)
+        .and_then(|rest| rest.split([',', '}']).next())
+        .and_then(|n| n.parse().ok())
+        .expect("a slot");
+    drop(node);
+
+    let node = start(&["--data", data]);
+    let (_, state) = get(&node, "/api/state");
+    assert_eq!(
+        field(&state, "mina", "sabbat"),
+        "100000000",
+        "the wallet and its coins are back"
+    );
+    let slot_after: u64 = state
+        .split("\"slot\":")
+        .nth(1)
+        .and_then(|rest| rest.split([',', '}']).next())
+        .and_then(|n| n.parse().ok())
+        .expect("a slot");
+    assert!(
+        slot_after >= slot_before,
+        "the chain went on from slot {slot_before}, not from 0 ({slot_after})"
+    );
+    let (status, html) = get(&node, "/spaces/1/");
+    assert_eq!(status, 200);
+    assert!(html.contains("still here"), "{html}");
+    drop(node);
+    std::fs::remove_dir_all(&dir).expect("cleans up");
+}
+
+#[test]
+fn a_public_node_signs_for_nobody_and_opens_only_what_it_was_told() {
+    let dir = std::env::temp_dir().join(format!("coven-serve-public-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.to_str().expect("a path");
+    let node = start(&[
+        "--public",
+        "--data",
+        data,
+        "--host",
+        "node.coven.test",
+        "--allow-origin",
+        "https://site.coven.test",
+    ]);
+
+    // No endpoint where the node signs, or changes how it runs.
+    for target in [
+        "/api/send?from=alice&to=bob&amount=1",
+        "/api/wallet?name=mina",
+        "/api/join?name=alice",
+        "/api/leave?name=alice",
+        "/api/rotate?validator=alice",
+        "/api/control?action=pause",
+        "/api/space/create?from=alice",
+        "/api/space/update?from=alice&id=1",
+        "/api/space/set?from=alice&id=1&key=k&value=v",
+        "/api/streams/send?from=alice",
+    ] {
+        let (status, body) = post(&node, target);
+        assert_eq!(status, 400, "{target}: {body}");
+        assert!(body.contains("signs for nobody"), "{target}: {body}");
+    }
+    // Reading, quoting and submitting signed transactions still work.
+    let (status, state) = get(&node, "/api/state");
+    assert_eq!(status, 200);
+    assert!(state.contains("\"public\":true"), "the page is told");
+    let (status, _, quote) = raw(
+        &node,
+        "POST",
+        "/api/space/quote?from=0x0000000000000000000000000000000000000001",
+        &[],
+        &form(&[("name", "q"), ("html", "<p>")]),
+    );
+    assert_eq!(status, 200, "{quote}");
+    let (status, refused) = post(&node, "/api/submit");
+    assert_eq!(status, 400, "{refused}");
+    assert!(
+        !refused.contains("signs for nobody"),
+        "submit is open: {refused}"
+    );
+
+    // Its validators' keys are not the ones anyone could make from the names.
+    assert!(
+        !field(&state, "alice", "address").contains("8feacc4981e2d57089a987108f69339a0876b294"),
+        "alice's key comes from the secret"
+    );
+    let secret = dir.join("secret.key");
+    assert!(secret.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "only its owner may read the secret");
+    }
+    let journal = std::fs::read_to_string(dir.join("journal.log")).unwrap();
+    let secret_text = std::fs::read_to_string(&secret).unwrap();
+    assert!(journal.contains("keys=secret") && !journal.contains(secret_text.trim()));
+
+    // Names and sites: only the ones given.
+    let (status, _) = call(&node, "GET", "/api/state", &[("Host", "node.coven.test")]);
+    assert_eq!(status, 200, "the --host name is answered");
+    let (status, _) = call(&node, "GET", "/api/state", &[("Host", "evil.test")]);
+    assert_eq!(status, 403);
+    let (status, head, _) = raw(
+        &node,
+        "GET",
+        "/api/state",
+        &[("Origin", "https://site.coven.test")],
+        "",
+    );
+    assert_eq!(status, 200);
+    assert!(
+        head.contains("Access-Control-Allow-Origin: https://site.coven.test"),
+        "{head}"
+    );
+    let (status, _, _) = raw(
+        &node,
+        "GET",
+        "/api/state",
+        &[("Origin", "https://evil.test")],
+        "",
+    );
+    assert_eq!(status, 403);
+    let (status, head, _) = raw(
+        &node,
+        "OPTIONS",
+        "/api/submit",
+        &[("Origin", "https://site.coven.test")],
+        "",
+    );
+    assert_eq!(status, 204, "{head}");
+    assert!(
+        head.contains("Access-Control-Allow-Methods: GET, POST"),
+        "{head}"
+    );
+
+    // The faucet: once per visitor, whatever address they ask for.
+    let a = format!("0x{}", "ab".repeat(20));
+    let b = format!("0x{}", "cd".repeat(20));
+    let (status, first) = post(&node, &format!("/api/faucet?to={a}"));
+    assert_eq!(status, 200, "{first}");
+    let (status, second) = post(&node, &format!("/api/faucet?to={b}"));
+    assert_eq!(status, 400, "{second}");
+    assert!(second.contains("already gave to you"), "{second}");
+    drop(node);
+    std::fs::remove_dir_all(&dir).expect("cleans up");
+}
+
+#[test]
+fn streams_take_names_keep_profiles_and_carry_posts() {
+    let node = start(&[]);
+    let send = |from: &str, fields: &[(&str, &str)]| {
+        let (status, _, body) = raw(
+            &node,
+            "POST",
+            &format!("/api/streams/send?from={from}"),
+            &[],
+            &form(fields),
+        );
+        (status, body)
+    };
+    let (status, body) = send("alice", &[("action", "name"), ("name", "moonchild")]);
+    assert_eq!(status, 200, "{body}");
+    send(
+        "alice",
+        &[
+            ("action", "profile"),
+            ("display", "Alice ☾"),
+            ("bio", "first of the circle"),
+            ("link", ""),
+            ("avatar", ""),
+        ],
+    );
+    let (status, body) = send("alice", &[("action", "post"), ("text", "blessed be")]);
+    assert_eq!(status, 200, "{body}");
+
+    let mut feed = String::new();
+    for _ in 0..200 {
+        feed = get(&node, "/api/streams/feed").1;
+        if feed.contains("blessed be") && feed.contains("\"handle\":\"moonchild\"") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(feed.contains("\"display\":\"Alice ☾\""), "{feed}");
+
+    send(
+        "bob",
+        &[
+            ("action", "post"),
+            ("text", "and to you"),
+            ("reply_to", "1"),
+        ],
+    );
+    send("carol", &[("action", "like"), ("id", "1")]);
+    let mut thread = String::new();
+    for _ in 0..200 {
+        thread = get(&node, "/api/streams/post?id=1").1;
+        if thread.contains("and to you") && thread.contains("\"likes\":1") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(thread.contains("\"reply_count\":1"), "{thread}");
+
+    let (status, profile) = get(&node, "/api/streams/profile?who=@moonchild");
+    assert_eq!(status, 200, "{profile}");
+    assert!(
+        profile.contains("first of the circle") && profile.contains("\"post_count\":1"),
+        "{profile}"
+    );
+    let (_, found) = get(&node, "/api/explorer/search?q=@moonchild");
+    assert!(found.contains("\"kind\":\"address\""), "{found}");
+
+    // Names are for good, and first come, first served.
+    let (_, taken) = get(&node, "/api/streams/name?name=moonchild");
+    assert!(taken.contains("\"taken\":true"), "{taken}");
+    let (_, free) = get(&node, "/api/streams/name?name=abc");
+    assert!(
+        free.contains("\"taken\":false") && free.contains("\"name_gas\":500000"),
+        "{free}"
+    );
+    let (status, again) = send("bob", &[("action", "name"), ("name", "moonchild")]);
+    assert_eq!(status, 400);
+    assert!(again.contains("someone already has that name"), "{again}");
+    let (status, bad) = send("bob", &[("action", "post"), ("text", "")]);
+    assert_eq!(status, 400, "{bad}");
+}
+
+#[test]
+fn spaces_get_previews_a_deploy_quote_and_streams_reads() {
+    let node = start(&[]);
+    // A preview: served like a space, sandboxed, with an owner, for a while.
+    let (status, _, made) = raw(
+        &node,
+        "POST",
+        "/api/space/preview?owner=alice",
+        &[],
+        &form(&[("html", "<h1>draft</h1>"), ("js", "1"), ("css", "h1{}")]),
+    );
+    assert_eq!(status, 200, "{made}");
+    let path = first(&made, "path");
+    let (status, head, html) = raw(&node, "GET", &path, &[], "");
+    assert_eq!(status, 200);
+    assert!(
+        html.contains("<h1>draft</h1>") && html.contains("/spaces-sdk.js"),
+        "{html}"
+    );
+    assert!(head.contains("sandbox allow-scripts"), "{head}");
+    assert!(
+        head.contains(&format!("{path}api/;")),
+        "the preview may only call its own API: {head}"
+    );
+    let null = [("Origin", "null")];
+    let (status, _, info) = raw(&node, "GET", &format!("{path}api/info"), &null, "");
+    assert_eq!(status, 200, "{info}");
+    assert!(
+        info.contains("\"preview\":true") && info.contains("\"name\":\"alice\""),
+        "{info}"
+    );
+    let (status, _, feed) = raw(&node, "GET", &format!("{path}api/streams/feed"), &null, "");
+    assert_eq!(status, 200, "{feed}");
+    assert_eq!(get(&node, "/spaces/preview/nope/").0, 404);
+
+    // A deploy quote: what it costs, and where the spell would live.
+    let wasm = "0061736d01000000";
+    let (status, _, quote) = raw(
+        &node,
+        "POST",
+        "/api/deploy/quote?from=alice&salt=5",
+        &[],
+        wasm,
+    );
+    assert_eq!(status, 200, "{quote}");
+    assert!(
+        quote.contains("\"spell\":\"0x") && quote.contains("\"fee_cap\":"),
+        "{quote}"
+    );
+    let (status, _, bad) = raw(
+        &node,
+        "POST",
+        "/api/deploy/quote?from=alice&salt=5",
+        &[],
+        "00ff",
+    );
+    assert_eq!(status, 400, "{bad}");
+
+    // A space with no spell linked says so.
+    let (status, _, _) = raw(
+        &node,
+        "POST",
+        "/api/space/create?from=alice",
+        &[],
+        &form(&[("name", "s"), ("html", "<p>")]),
+    );
+    assert_eq!(status, 200);
+    for _ in 0..200 {
+        if get(&node, "/spaces/1/").0 == 200 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (status, _, spell) = raw(&node, "GET", "/spaces/1/api/spell?input=00", &null, "");
+    assert_eq!(status, 400);
+    assert!(spell.contains("no spell linked"), "{spell}");
 }

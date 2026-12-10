@@ -6,16 +6,22 @@
 //! | Solidity                 | Here                               |
 //! |--------------------------|------------------------------------|
 //! | `msg.sender`             | `ctx.caller()`                     |
+//! | `address(this)`          | `ctx.me()`                         |
+//! | `tx.origin`              | `ctx.origin()`                     |
+//! | `msg.value`              | `ctx.value(asset)`                 |
 //! | `block.number`           | `ctx.slot()`                       |
 //! | `view` function          | takes `&Context` (cannot write)    |
 //! | state-changing function  | takes `&mut Context`               |
-//! | `emit Event(...)`        | `ctx.emit(Event::...)`             |
+//! | `emit Event(...)`        | `ctx.emit(Event::...)`, `ctx.log(..)` |
 //! | `initializer` modifier   | `ctx.init_once(label)`             |
+//! | calling another contract | `ctx.call(..)`, `ctx.view_call(..)` |
+//! | `new Contract{salt: s}`  | `ctx.deploy(code_hash, s, ..)`     |
 //!
-//! This file is the **native** Context: it runs a spell directly against a
-//! `State`. Inside the Wasm VM the same API exists in `guest.rs`, where each
-//! method calls out to the host. The typed helpers (`get_u128`, `set_bool`,
-//! `init_once`, ...) are shared by both and live in `context_typed.rs`.
+//! This file is the **native** Context: it runs a spell against the chain's
+//! journal (see `world.rs`). Inside the Wasm VM the same API exists in
+//! `guest.rs`, where each method calls out to the host. The typed helpers
+//! (`get_u128`, `set_bool`, `init_once`, ...) are shared by both and live in
+//! `context_typed.rs`.
 //!
 //! Dev notes:
 //! - **Zero is the default, and zero is never stored.** `get_u128` returns 0
@@ -30,69 +36,91 @@
 //! - Reads take `&self` and writes take `&mut self`. Gas is tracked in a
 //!   `Cell` so that reads can still be charged; that is why a read-only
 //!   function can honestly be typed `fn(&Context)`.
-//! - Writes land in a scratch map (`pending`) and only reach real state if
-//!   the whole call succeeds. See `state.rs`.
+//! - Writes go into the transaction's journal and are undone if this call
+//!   (or the transaction) fails. See `world.rs` and `state.rs`.
+//! - A `view_call` sets `read_only` for the whole call below it: writes,
+//!   events and coin moves fail with `ReadOnly`.
 
 use crate::error::{Error, Result};
-use crate::event::Event;
+use crate::event::{Event, MAX_LOG_DATA, MAX_TOPICS};
 use crate::gas;
 use crate::key::key;
-use crate::types::{Address, MAX_VALUE_LEN};
+use crate::types::{Address, Amount, MAX_VALUE_LEN};
+use crate::world::{
+    self, Asset, Backend, Call, CodeHash, Create, HashKind, Journal, REENTRY_LABEL,
+};
 use std::cell::Cell;
-use std::collections::BTreeMap;
-
-/// Raw storage: encoded key to encoded value.
-pub(crate) type Map = BTreeMap<Vec<u8>, Vec<u8>>;
-/// One call's writes. `None` means "deleted".
-pub(crate) type Writes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 pub struct Context<'a> {
-    base: &'a Map,
-    pending: Writes,
-    events: Vec<Event>,
+    backend: &'a dyn Backend,
+    journal: &'a mut Journal,
+    me: Address,
     caller: Address,
+    origin: Address,
+    value: Vec<(Asset, Amount)>,
     slot: u64,
+    read_only: bool,
     gas_limit: u64,
     gas_left: Cell<u64>,
 }
 
-/// What `State` takes back from a finished `Context`.
-pub(crate) struct Finished {
-    pub writes: Writes,
-    pub events: Vec<Event>,
-    pub gas_used: u64,
-}
-
 impl<'a> Context<'a> {
-    pub(crate) fn new(base: &'a Map, caller: Address, slot: u64, gas_limit: u64) -> Self {
+    pub(crate) fn new(backend: &'a dyn Backend, journal: &'a mut Journal, call: &Call<'_>) -> Self {
         Self {
-            base,
-            pending: BTreeMap::new(),
-            events: Vec::new(),
-            caller,
-            slot,
-            gas_limit,
-            gas_left: Cell::new(gas_limit),
+            backend,
+            journal,
+            me: call.to,
+            caller: call.caller,
+            origin: call.origin,
+            value: call.value.to_vec(),
+            slot: call.slot,
+            read_only: call.read_only,
+            gas_limit: call.gas_limit,
+            gas_left: Cell::new(call.gas_limit),
         }
     }
 
-    pub(crate) fn finish(self) -> Finished {
-        Finished {
-            gas_used: self.gas_limit - self.gas_left.get(),
-            writes: self.pending,
-            events: self.events,
+    pub(crate) fn gas_used(&self) -> u64 {
+        self.gas_limit - self.gas_left.get()
+    }
+
+    pub(crate) fn journal_mut(&mut self) -> &mut Journal {
+        self.journal
+    }
+
+    fn writable(&self) -> Result<()> {
+        if self.read_only {
+            Err(Error::ReadOnly)
+        } else {
+            Ok(())
         }
     }
 
     // ── Who and when ────────────────────────────────────────────────────
-    /// Who is making this call.
+    /// Who is making this call: an account, or the spell that called this one.
     pub fn caller(&self) -> Address {
         self.caller
+    }
+
+    /// This spell's own address. Its coins are the balance here.
+    pub fn me(&self) -> Address {
+        self.me
+    }
+
+    /// Who signed the transaction this call is part of. For logs and
+    /// limits, never for permission checks: use `caller` for those.
+    pub fn origin(&self) -> Address {
+        self.origin
     }
 
     /// The chain slot this call runs in. Use it for deadlines and vesting.
     pub fn slot(&self) -> u64 {
         self.slot
+    }
+
+    /// Whether this call may not write, emit or move coins (a `view_call`).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn gas_left(&self) -> u64 {
@@ -110,6 +138,161 @@ impl<'a> Context<'a> {
         }
         self.gas_left.set(left - cost);
         Ok(())
+    }
+
+    // ── Value: coins attached to this call ──────────────────────────────
+    /// How much of `asset` came with this call (already in `me()`'s balance).
+    pub fn value(&self, asset: Asset) -> Amount {
+        self.value
+            .iter()
+            .filter(|(a, _)| *a == asset)
+            .map(|(_, amount)| *amount)
+            .sum()
+    }
+
+    /// Everything that came with this call.
+    pub fn values(&self) -> &[(Asset, Amount)] {
+        &self.value
+    }
+
+    /// Anyone's balance of `asset`, a spell's included, as of now in this
+    /// transaction.
+    pub fn balance(&self, who: Address, asset: Asset) -> Result<Amount> {
+        self.consume_gas(gas::BALANCE)?;
+        self.journal.balance(self.backend, who, asset)
+    }
+
+    /// Sends this spell's own coins to `to`.
+    pub fn transfer(&mut self, to: Address, asset: Asset, amount: Amount) -> Result<()> {
+        self.writable()?;
+        self.consume_gas(gas::TRANSFER)?;
+        let me = self.me;
+        self.journal.transfer(self.backend, me, to, asset, amount)
+    }
+
+    // ── Other spells ────────────────────────────────────────────────────
+    /// Calls another spell with `input`, sending `value` from this spell's
+    /// balance. Gives it up to `gas` (0: as much as allowed, which is 63/64 of
+    /// what is left). Returns its output, or its error; either way this spell
+    /// carries on, and nothing the failed call did is kept.
+    pub fn call(
+        &mut self,
+        spell: Address,
+        input: &[u8],
+        gas: u64,
+        value: &[(Asset, Amount)],
+    ) -> Result<Vec<u8>> {
+        if value.iter().any(|(_, amount)| *amount > 0) {
+            self.writable()?;
+        }
+        self.invoke(spell, input, gas, value, self.read_only)
+    }
+
+    /// Calls another spell that may not change anything (Ethereum's
+    /// STATICCALL). For asking questions of spells you do not trust.
+    pub fn view_call(&mut self, spell: Address, input: &[u8], gas: u64) -> Result<Vec<u8>> {
+        self.invoke(spell, input, gas, &[], true)
+    }
+
+    fn invoke(
+        &mut self,
+        spell: Address,
+        input: &[u8],
+        gas_wanted: u64,
+        value: &[(Asset, Amount)],
+        read_only: bool,
+    ) -> Result<Vec<u8>> {
+        self.consume_gas(gas::CALL + gas::VALUE * value.len() as u64)?;
+        let left = self.gas_left();
+        let most = left - left / 64;
+        let give = if gas_wanted == 0 {
+            most
+        } else {
+            gas_wanted.min(most)
+        };
+        let outcome = world::execute(
+            self.backend,
+            self.journal,
+            Call {
+                to: spell,
+                caller: self.me,
+                origin: self.origin,
+                value,
+                gas_limit: give,
+                slot: self.slot,
+                read_only,
+            },
+            input,
+        );
+        self.consume_gas(outcome.gas_used)?;
+        outcome.result
+    }
+
+    /// Makes a new spell running `code` (any code already on the chain),
+    /// at an address only this spell, `salt` and the code decide (like
+    /// CREATE2), runs its setup call `init` with `value` from this spell, and
+    /// returns its address.
+    pub fn deploy(
+        &mut self,
+        code: CodeHash,
+        salt: u64,
+        init: &[u8],
+        gas: u64,
+        value: &[(Asset, Amount)],
+    ) -> Result<Address> {
+        self.writable()?;
+        self.consume_gas(gas::DEPLOY + gas::VALUE * value.len() as u64)?;
+        let left = self.gas_left();
+        let most = left - left / 64;
+        let give = if gas == 0 { most } else { gas.min(most) };
+        let outcome = world::create(
+            self.backend,
+            self.journal,
+            Create {
+                deployer: self.me,
+                origin: self.origin,
+                code,
+                salt,
+                value,
+                gas_limit: give,
+                slot: self.slot,
+            },
+            init,
+        );
+        self.consume_gas(outcome.gas_used)?;
+        outcome.result
+    }
+
+    /// The code a spell runs, or `None` if no spell lives there.
+    pub fn code_of(&self, spell: Address) -> Result<Option<CodeHash>> {
+        self.consume_gas(gas::BALANCE)?;
+        Ok(self.journal.code_of(self.backend, spell))
+    }
+
+    /// Lets other spells call this one while it is already running (for
+    /// callbacks). Off by default, which rules out reentrancy attacks; turn
+    /// it on only if every function is safe to enter twice.
+    pub fn allow_reentry(&mut self, allow: bool) -> Result<()> {
+        if allow {
+            self.set(&[REENTRY_LABEL], &[1])
+        } else {
+            self.delete(&[REENTRY_LABEL])
+        }
+    }
+
+    // ── Cryptography ────────────────────────────────────────────────────
+    pub fn hash(&self, kind: HashKind, data: &[u8]) -> Result<[u8; 32]> {
+        self.consume_gas(gas::HASH + gas::HASH_PER_WORD * (data.len() as u64).div_ceil(32))?;
+        self.backend.hash(kind, data).ok_or(Error::Unsupported)
+    }
+
+    /// Checks a post-quantum signature (the chain's wire format: scheme id,
+    /// public key, signature) over `message`. Returns who signed it, or
+    /// `None` if it is not valid. Use it for multisigs, signed vouchers and
+    /// orders signed off the chain.
+    pub fn verify(&self, signature: &[u8], message: &[u8]) -> Result<Option<Address>> {
+        self.consume_gas(gas::VERIFY + gas::HASH_PER_WORD * (message.len() as u64).div_ceil(32))?;
+        self.backend.verify(signature, message)
     }
 
     // ── Raw bytes ───────────────────────────────────────────────────────
@@ -132,31 +315,46 @@ impl<'a> Context<'a> {
     // the same limits. Spell code never needs them; use `get`/`set`/`delete`.
     pub fn get_raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.consume_gas(gas::READ)?;
-        Ok(match self.pending.get(key) {
-            Some(written) => written.clone(),
-            None => self.base.get(key).cloned(),
-        })
+        Ok(self.journal.get(self.backend, self.me, key))
     }
 
     pub fn set_raw(&mut self, key: Vec<u8>, value: &[u8]) -> Result<()> {
+        self.writable()?;
         if value.len() > MAX_VALUE_LEN {
             return Err(Error::ValueTooLarge);
         }
         self.consume_gas(gas::WRITE + gas::WRITE_PER_BYTE * (key.len() + value.len()) as u64)?;
-        self.pending.insert(key, Some(value.to_vec()));
+        let me = self.me;
+        self.journal.put(me, key, Some(value.to_vec()));
         Ok(())
     }
 
     pub fn delete_raw(&mut self, key: Vec<u8>) -> Result<()> {
+        self.writable()?;
         self.consume_gas(gas::DELETE)?;
-        self.pending.insert(key, None);
+        let me = self.me;
+        self.journal.put(me, key, None);
         Ok(())
     }
 
     // ── Events ──────────────────────────────────────────────────────────
     pub fn emit(&mut self, event: Event) -> Result<()> {
+        self.writable()?;
         self.consume_gas(gas::EVENT)?;
-        self.events.push(event);
+        self.emit_raw(event);
         Ok(())
+    }
+
+    /// A spell's own event: up to four 32-byte topics to search by, and
+    /// some data. Explorers and the node's log search find it by topic.
+    pub fn log(&mut self, topics: &[[u8; 32]], data: &[u8]) -> Result<()> {
+        if topics.len() > MAX_TOPICS || data.len() > MAX_LOG_DATA {
+            return Err(Error::BadInput);
+        }
+        self.consume_gas(gas::WRITE_PER_BYTE * (32 * topics.len() + data.len()) as u64)?;
+        self.emit(Event::Log {
+            topics: topics.to_vec(),
+            data: data.to_vec(),
+        })
     }
 }

@@ -25,7 +25,6 @@ use coven_chain::{
     Config, Devnet, Network, SlotResult, MAX_KEY_HEIGHT, MIN_KEY_HEIGHT, UNBOND_MOONS,
 };
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::Duration;
@@ -52,11 +51,35 @@ coven gather [options]       start a devnet and watch it
                      money. `mainnet` is a REHEARSAL of the real rules (exactly
                      100,000,000 Sabbat, no faucet) on this one machine, with public
                      keys: it shows how mainnet will work, it is not mainnet.
-  --wasm FILE        run the demo token from this compiled Wasm spell (see
-                     guests/managed-token) instead of the built-in native one
   --quiet            only slot lines, key changes and skips
   --serve            also open a web front end on this computer (see --port)
   --port N           port for --serve (default 7878; 0 picks a free one)
+  --data DIR         with --serve: keep the chain in DIR (DIR/journal.log) and pick
+                     up where it left off next time. The journal's settings win
+                     over the ones given here.
+
+Public node (see docs/deploy.md):
+  --public           serve a chain other people use: the node signs for nobody
+                     (no devnet wallets, no sending as validators, no pausing),
+                     only takes transactions signed by the sender's own wallet,
+                     and makes its validators' keys from DIR/secret.key. Needs
+                     --data. Slots default to the real 4 seconds.
+  --host NAME        also answer to this name (the domain your HTTPS proxy uses);
+                     repeat for more
+  --allow-origin URL let this website use the node from a browser (CORS), e.g.
+                     https://coven.vercel.app; repeat for more
+  --public-url URL   how the world reaches the node, e.g. https://node.example.org
+  --listen ADDR      listen on this address (default 127.0.0.1; keep it behind a
+                     proxy and leave it, or 0.0.0.0 to answer directly)
+  --trust-proxy      take the visitor's address from X-Forwarded-For (only with
+                     your own proxy in front: it limits the faucet per visitor)
+
+Media (pictures and video; see docs/devs/07-media-and-ipfs.md):
+  --ipfs URL         an IPFS node's RPC address (http://127.0.0.1:5001): files up
+                     to 1 MiB are pinned there too, and the node keeps no copy
+  --ipfs-keep        with --ipfs: keep our own copy of those files as well
+  --ipfs-gateway URL a public IPFS gateway pages may fall back to, e.g.
+                     https://ipfs.io
 ";
 
 struct Options {
@@ -65,8 +88,6 @@ struct Options {
     pace: Duration,
     key_height: u8,
     unbond_moons: u64,
-    /// The demo token as a compiled Wasm file (`--wasm`), if given.
-    wasm: Option<PathBuf>,
     network: Network,
     steady: bool,
     quiet: bool,
@@ -75,6 +96,22 @@ struct Options {
     port: u16,
     /// Whether `--slots` was given (serving defaults to "keep going").
     slots_given: bool,
+    /// Keep the chain here between runs (`--data`, needs `--serve`).
+    data: Option<std::path::PathBuf>,
+    /// Run as a public node (`--public`): see `node::http::Access`.
+    public: bool,
+    hosts: Vec<String>,
+    origins: Vec<String>,
+    public_url: Option<String>,
+    listen: std::net::IpAddr,
+    trust_proxy: bool,
+    ipfs: Option<String>,
+    ipfs_keep: bool,
+    ipfs_gateway: Option<String>,
+    /// Whether `--pace` was given (a public node defaults to the real slot time).
+    pace_given: bool,
+    /// Whether `--key-height` was given (a public node defaults to the longest).
+    key_height_given: bool,
 }
 
 pub fn run(args: &[String]) -> Result<ExitCode> {
@@ -83,19 +120,14 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
 
-    let token_wasm = match &options.wasm {
-        Some(path) => {
-            Some(std::fs::read(path).map_err(|e| format!("--wasm {}: {e}", path.display()))?)
-        }
-        None => None,
-    };
     let config = Config {
         validators: options.validators,
         key_height: options.key_height,
-        flaky: !options.steady,
-        traffic: true,
+        flaky: !options.steady && !options.public,
+        // Demo transfers between the validators are for watching a devnet
+        // locally; a public chain only carries what people send.
+        traffic: !options.public,
         unbond_moons: options.unbond_moons,
-        token_wasm,
         network: options.network,
         ..Config::default()
     };
@@ -107,6 +139,20 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                 pace_ms: u64::try_from(options.pace.as_millis()).unwrap_or(u64::MAX),
                 limit: (options.slots_given && options.slots > 0).then_some(options.slots),
                 quiet: options.quiet,
+                data: options.data.clone(),
+                listen: options.listen,
+                access: node::Access {
+                    public: options.public,
+                    hosts: options.hosts.clone(),
+                    origins: options.origins.clone(),
+                    public_url: options.public_url.clone(),
+                    trust_proxy: options.trust_proxy,
+                    ipfs_gateway: options.ipfs_gateway.clone(),
+                },
+                media: node::MediaSettings {
+                    ipfs: options.ipfs.clone(),
+                    keep_local: options.ipfs_keep,
+                },
             },
         );
     }
@@ -117,9 +163,8 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     for (name, address) in &accounts {
         log.name(*address, name);
     }
-    log.name(net.token(), "token");
 
-    if !emit(&log.banner(&config, &accounts, net.token())) {
+    if !emit(&log.banner(&config, &accounts)) {
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -159,7 +204,6 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                 missed: utility.missed_votes + utility.missed_turns,
                 points: utility.points,
                 earned: utility.earned,
-                tokens: net.token_balance(*address),
                 fees: utility.earned_fees,
             }
         })
@@ -182,13 +226,24 @@ fn parse(args: &[String]) -> Result<Option<Options>> {
         pace: Duration::from_millis(DEFAULT_PACE_MS),
         key_height: 5,
         unbond_moons: UNBOND_MOONS,
-        wasm: None,
         network: Network::Testnet,
         steady: false,
         quiet: false,
         serve: false,
         port: node::DEFAULT_PORT,
         slots_given: false,
+        data: None,
+        public: false,
+        hosts: Vec::new(),
+        origins: Vec::new(),
+        public_url: None,
+        listen: std::net::IpAddr::from([127, 0, 0, 1]),
+        trust_proxy: false,
+        ipfs: None,
+        ipfs_keep: false,
+        ipfs_gateway: None,
+        pace_given: false,
+        key_height_given: false,
     };
 
     let mut args = args.iter();
@@ -207,19 +262,80 @@ fn parse(args: &[String]) -> Result<Option<Options>> {
             "--serve" => options.serve = true,
             "--port" => options.port = value("0 picks a free port")?.parse()?,
             "--validators" => options.validators = value("4 to 10")?.parse()?,
-            "--pace" => options.pace = Duration::from_millis(value("milliseconds")?.parse()?),
-            "--key-height" => options.key_height = value("5 to 10")?.parse()?,
-            "--unbond-moons" => options.unbond_moons = value("moons, 0 for instant")?.parse()?,
-            "--wasm" => {
-                let file = args.next().ok_or("--wasm needs a file")?;
-                options.wasm = Some(PathBuf::from(file));
+            "--pace" => {
+                options.pace = Duration::from_millis(value("milliseconds")?.parse()?);
+                options.pace_given = true;
             }
+            "--key-height" => {
+                options.key_height = value("5 to 10")?.parse()?;
+                options.key_height_given = true;
+            }
+            "--unbond-moons" => options.unbond_moons = value("moons, 0 for instant")?.parse()?,
             "--network" => {
                 let name = args.next().ok_or("--network needs testnet or mainnet")?;
                 options.network = Network::parse(name)
                     .ok_or_else(|| format!("--network must be testnet or mainnet, not `{name}`"))?;
             }
             "--steady" => options.steady = true,
+            "--data" => options.data = Some(value("a directory")?.into()),
+            "--public" => options.public = true,
+            "--host" => options
+                .hosts
+                .push(value("a host name, such as node.example.org")?.to_ascii_lowercase()),
+            "--allow-origin" => {
+                let origin = value("a site, such as https://coven.example.org")?
+                    .trim_end_matches('/')
+                    .to_string();
+                let bare = origin.split_once("://").is_some_and(|(scheme, rest)| {
+                    (scheme == "https" || scheme == "http")
+                        && !rest.is_empty()
+                        && !rest.contains('/')
+                });
+                if !bare {
+                    return Err(format!("--allow-origin takes a site like https://coven.example.org, not `{origin}`").into());
+                }
+                options.origins.push(origin);
+            }
+            "--public-url" => {
+                let url = value("https://node.example.org")?
+                    .trim_end_matches('/')
+                    .to_string();
+                if !(url.starts_with("https://") || url.starts_with("http://")) {
+                    return Err(format!(
+                        "--public-url takes https://node.example.org, not `{url}`"
+                    )
+                    .into());
+                }
+                options.public_url = Some(url);
+            }
+            "--listen" => {
+                options.listen = value("an address, such as 0.0.0.0")?
+                    .parse()
+                    .map_err(|_| "--listen takes an IP address, such as 127.0.0.1 or 0.0.0.0")?;
+            }
+            "--trust-proxy" => options.trust_proxy = true,
+            "--ipfs" => {
+                let url = value("an IPFS RPC address, such as http://127.0.0.1:5001")?;
+                if !url.starts_with("http://") {
+                    return Err(format!("--ipfs takes http://HOST:PORT (the IPFS node's RPC, which is local), not `{url}`").into());
+                }
+                options.ipfs = Some(url.trim_end_matches('/').to_string());
+            }
+            "--ipfs-keep" => options.ipfs_keep = true,
+            "--ipfs-gateway" => {
+                let url = value("a gateway, such as https://ipfs.io")?
+                    .trim_end_matches('/')
+                    .to_string();
+                if !(url.starts_with("https://") || url.starts_with("http://"))
+                    || url.contains(['\'', ';', ' '])
+                {
+                    return Err(format!(
+                        "--ipfs-gateway takes a site like https://ipfs.io, not `{url}`"
+                    )
+                    .into());
+                }
+                options.ipfs_gateway = Some(url);
+            }
             "--quiet" => options.quiet = true,
             "--help" | "-h" => return Ok(None),
             other => return Err(format!("gather: unknown option `{other}`\n\n{USAGE}").into()),
@@ -235,6 +351,30 @@ fn parse(args: &[String]) -> Result<Option<Options>> {
         return Err(
             format!("--key-height must be between {MIN_KEY_HEIGHT} and {MAX_KEY_HEIGHT}").into(),
         );
+    }
+    if options.public {
+        options.serve = true;
+        if options.data.is_none() {
+            return Err("--public needs --data DIR: a public chain must survive a restart".into());
+        }
+        if !options.pace_given {
+            options.pace = Duration::from_secs(coven_chain::SLOT_SECONDS);
+        }
+        // Vote keys that last 1,024 slots (about 68 minutes at 4 s) rather
+        // than the devnet's 32, which exist to show rotation quickly.
+        if !options.key_height_given {
+            options.key_height = MAX_KEY_HEIGHT;
+        }
+    } else if !options.hosts.is_empty() || !options.origins.is_empty() || options.trust_proxy {
+        return Err(
+            "--host, --allow-origin and --trust-proxy are for a public node; add --public".into(),
+        );
+    }
+    if !options.listen.is_loopback() && !options.public {
+        return Err("only a --public node listens beyond this computer: it is the only kind that signs for nobody".into());
+    }
+    if options.data.is_some() && !options.serve {
+        return Err("--data keeps a served chain; add --serve".into());
     }
     Ok(Some(options))
 }

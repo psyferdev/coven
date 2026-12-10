@@ -28,9 +28,8 @@ use coven_chain::{
     Coin, Config, Finalized, Moon, Network, Params, SlotReport, SlotResult, TxKind, TxOutcome,
     TxReport, COIN_NAME, COIN_SYMBOL, FEE_BASE, FEE_PER_GAS, FLAKY_EVERY, MAIN_COIN_NAME,
     MAIN_COIN_SYMBOL, POINTS_PER_TX, POINTS_PROPOSE, POINTS_VOTE, SBBT_DECIMALS, SBBT_UNIT,
-    TOKEN_UNIT,
 };
-use coven_spells::{Address, Event, SYMBOL};
+use coven_spells::{Address, Event};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 
@@ -94,7 +93,6 @@ pub struct Row {
     pub missed: u64,
     pub points: u64,
     pub earned: u128,
-    pub tokens: u128,
     /// Sabbat earned from fees (smallest units).
     pub fees: u128,
 }
@@ -123,12 +121,7 @@ impl Log {
     }
 
     // ── What is printed once at the start ───────────────────────────────
-    pub fn banner(
-        &self,
-        config: &Config,
-        accounts: &[(String, Address)],
-        token: Address,
-    ) -> String {
+    pub fn banner(&self, config: &Config, accounts: &[(String, Address)]) -> String {
         let mut out = vec![
             self.style.paint(
                 BOLD,
@@ -158,11 +151,6 @@ impl Log {
             ));
         }
         out.push(String::new());
-        out.push(format!(
-            "  demo token {SYMBOL} lives at {} (admin: {})",
-            short(token),
-            accounts.first().map_or("nobody", |(name, _)| name)
-        ));
         let per_seat = self.params.reward_per_seat_at(0);
         out.push(format!(
             "  every slot creates {} {COIN_SYMBOL} ({COIN_NAME}), {} for each of the {} seats, shared by points: \
@@ -343,9 +331,12 @@ impl Log {
                 };
                 format!("{sender} sent {shown} to {}", self.who(*to))
             }
-            (TxKind::Call { .. }, TxOutcome::Ok { gas_used, events }) => {
-                self.describe_events(&sender, events, *gas_used)
-            }
+            (
+                TxKind::Call { .. },
+                TxOutcome::Ok {
+                    gas_used, events, ..
+                },
+            ) => self.describe_events(&sender, events, *gas_used),
             (
                 TxKind::Deploy { bytes },
                 TxOutcome::Deployed {
@@ -371,39 +362,23 @@ impl Log {
     }
 
     fn describe_events(&self, sender: &str, events: &[Event], gas: u64) -> String {
-        let parts: Vec<String> = events
-            .iter()
-            .filter_map(|event| match event {
-                Event::Transfer { from, to, amount } if from.is_zero() => Some(format!(
-                    "{} was minted {} {SYMBOL}",
-                    self.who(*to),
-                    tokens(*amount)
-                )),
-                Event::Transfer { from, to, amount } if to.is_zero() => Some(format!(
-                    "{} burned {} {SYMBOL}",
-                    self.who(*from),
-                    tokens(*amount)
-                )),
-                Event::Transfer { from, to, amount } => Some(format!(
-                    "{} sent {} {SYMBOL} to {}",
-                    self.who(*from),
-                    tokens(*amount),
-                    self.who(*to)
-                )),
-                _ => None,
-            })
-            .collect();
-        if parts.is_empty() {
-            format!("{sender} called a spell ({} gas)", grouped(gas.into()))
-        } else {
-            parts.join(", ")
+        match events.len() {
+            0 => format!("{sender} called a spell ({} gas)", grouped(gas.into())),
+            1 => format!(
+                "{sender} called a spell (1 event, {} gas)",
+                grouped(gas.into())
+            ),
+            n => format!(
+                "{sender} called a spell ({n} events, {} gas)",
+                grouped(gas.into())
+            ),
         }
     }
 
     fn kind_name(&self, kind: &TxKind) -> String {
         match kind {
             TxKind::Transfer { .. } => "transfer".to_string(),
-            TxKind::Call { spell } => format!("call to {}", self.who(*spell)),
+            TxKind::Call { spell, .. } => format!("call to {}", self.who(*spell)),
             TxKind::Announce => "key announcement".to_string(),
             TxKind::Leave => "leave request".to_string(),
             TxKind::Deploy { bytes } => format!("deploy of {bytes} bytes"),
@@ -459,6 +434,11 @@ impl Log {
 
     /// A name if we know one, otherwise a short hex form.
     /// The name an address goes by here, or a short `0x1234…abcd`.
+    /// The name an address was given, if it was given one.
+    pub fn name_of(&self, address: Address) -> Option<String> {
+        self.names.get(&address).cloned()
+    }
+
     pub fn who(&self, address: Address) -> String {
         if address.is_zero() {
             return "nobody".to_string();
@@ -502,7 +482,6 @@ impl Log {
             "points",
             "earned",
             "share",
-            SYMBOL,
             MAIN_COIN_SYMBOL,
         ];
         let body: Vec<Vec<String>> = rows
@@ -516,7 +495,6 @@ impl Log {
                     row.points.to_string(),
                     grouped(row.earned),
                     percent(row.earned, created),
-                    tokens(row.tokens),
                     sabbat(row.fees),
                 ]
             })
@@ -593,18 +571,6 @@ pub fn sabbat(amount: u128) -> String {
     }
 }
 
-/// Token amounts have 9 decimals: `12_500_000_000` is `12.5`.
-pub fn tokens(amount: u128) -> String {
-    let whole = grouped(amount / TOKEN_UNIT);
-    let fraction = format!("{:09}", amount % TOKEN_UNIT);
-    let fraction = fraction.trim_end_matches('0');
-    if fraction.is_empty() {
-        whole
-    } else {
-        format!("{whole}.{fraction}")
-    }
-}
-
 /// `part` of `total` as a percentage with one decimal.
 fn percent(part: u128, total: u128) -> String {
     if total == 0 {
@@ -637,15 +603,6 @@ mod tests {
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(1_000), "1,000");
         assert_eq!(grouped(1_234_567), "1,234,567");
-    }
-
-    #[test]
-    fn token_amounts_show_their_decimals() {
-        assert_eq!(tokens(0), "0");
-        assert_eq!(tokens(12 * TOKEN_UNIT), "12");
-        assert_eq!(tokens(12 * TOKEN_UNIT + TOKEN_UNIT / 2), "12.5");
-        assert_eq!(tokens(1), "0.000000001");
-        assert_eq!(tokens(1_000_000 * TOKEN_UNIT), "1,000,000");
     }
 
     #[test]

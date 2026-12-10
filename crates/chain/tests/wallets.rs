@@ -4,7 +4,7 @@
 
 use coven_chain::{
     Body, Coin, Config, Devnet, Error, Network, SlotResult, TxOutcome, FAUCET_COOLDOWN_SLOTS,
-    FAUCET_ESBT, FAUCET_NAME, FAUCET_SBBT, FAUCET_TOKENS, MAX_MEMPOOL, MAX_WALLETS,
+    FAUCET_ESBT, FAUCET_NAME, FAUCET_SBBT, MAX_MEMPOOL, MAX_WALLETS,
 };
 
 fn steady() -> Config {
@@ -76,7 +76,7 @@ fn there_is_a_wallet_limit() {
 }
 
 #[test]
-fn the_faucet_pays_both_coins_and_tokens_from_its_own_stock() {
+fn the_faucet_pays_both_coins_from_its_own_stock() {
     let mut net = net();
     let address = net.create_wallet("mina").unwrap();
     // No waiting for rewards: the faucet starts with its own stock.
@@ -85,7 +85,6 @@ fn the_faucet_pays_both_coins_and_tokens_from_its_own_stock() {
     let ledger = &net.chain().ledger;
     assert_eq!(ledger.balance_of(Coin::Esbat, address), FAUCET_ESBT);
     assert_eq!(ledger.balance_of(Coin::Sabbat, address), FAUCET_SBBT);
-    assert_eq!(net.token_balance(address), FAUCET_TOKENS);
 }
 
 #[test]

@@ -507,3 +507,55 @@ fn a_spell_that_is_too_big_is_refused() {
     let err = load_bytes(&vec![0; coven_vm::MAX_PROGRAM_LEN + 1]);
     assert!(matches!(err, Err(LoadError::TooBig { .. })));
 }
+
+/// Every import a spell may use, with exactly the signatures the host
+/// offers: a spell importing all of them loads, and one wrong signature
+/// is refused at load time.
+const EVERY_IMPORT: &str = r#"
+  (import "coven" "caller" (func (param i32)))
+  (import "coven" "slot" (func (result i64)))
+  (import "coven" "input_len" (func (result i32)))
+  (import "coven" "input_read" (func (param i32)))
+  (import "coven" "output_write" (func (param i32 i32)))
+  (import "coven" "storage_get" (func (param i32 i32 i32 i32) (result i32)))
+  (import "coven" "storage_set" (func (param i32 i32 i32 i32)))
+  (import "coven" "storage_delete" (func (param i32 i32)))
+  (import "coven" "emit" (func (param i32 i32)))
+  (import "coven" "me" (func (param i32)))
+  (import "coven" "origin" (func (param i32)))
+  (import "coven" "value_count" (func (result i32)))
+  (import "coven" "value_read" (func (param i32)))
+  (import "coven" "balance" (func (param i32 i64 i32)))
+  (import "coven" "transfer" (func (param i32 i64 i32)))
+  (import "coven" "call" (func (param i32 i32 i32 i64 i32 i32 i32) (result i32)))
+  (import "coven" "return_len" (func (result i32)))
+  (import "coven" "return_read" (func (param i32)))
+  (import "coven" "deploy" (func (param i32 i64 i32 i32 i64 i32 i32 i32) (result i32)))
+  (import "coven" "code_of" (func (param i32 i32) (result i32)))
+  (import "coven" "hash" (func (param i32 i32 i32 i32)))
+  (import "coven" "verify" (func (param i32 i32 i32 i32 i32) (result i32)))
+"#;
+
+#[test]
+fn a_spell_may_import_the_whole_world_interface() {
+    let wasm = wat::parse_str(format!(
+        "(module {EVERY_IMPORT}
+           (memory (export \"memory\") 1)
+           (func (export \"call\") (result i32) i32.const 0))"
+    ))
+    .unwrap();
+    let program = load_bytes(&wasm).expect("all 22 imports load");
+    let mut state = State::default();
+    let done = state.call(alice(), 1, GAS, |ctx| program.run(ctx, &[]));
+    done.result.expect("and the spell runs");
+
+    // `call` with a value count as i64 instead of i32: refused.
+    let wrong = wat::parse_str(
+        r#"(module
+             (import "coven" "call" (func (param i32 i32 i32 i64 i32 i64 i32) (result i32)))
+             (memory (export "memory") 1)
+             (func (export "call") (result i32) i32.const 0))"#,
+    )
+    .unwrap();
+    assert!(matches!(load_bytes(&wrong), Err(LoadError::BadImport(_))));
+}

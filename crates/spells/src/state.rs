@@ -1,10 +1,17 @@
-//! `State`: one spell's storage, and the only way to run code against it.
+//! `State`: one spell's storage on its own, and the simplest way to run a
+//! spell's code against it.
+//!
+//! On the chain a spell runs inside a transaction's journal, next to every
+//! other spell (see `world.rs`). `State` is the same thing with nobody else
+//! around: one spell, no coins, no other spells to call. It is what the
+//! spell tests use, and what the chain keeps as each spell's committed
+//! storage.
 //!
 //! Dev notes:
-//! - **Calls are atomic.** `State::call` gives your code a scratch pad. If
-//!   your code returns `Ok`, every write lands at once. If it returns `Err`
-//!   (or runs out of gas), nothing lands and no events are emitted. You never
-//!   have to "undo" half a transfer.
+//! - **Calls are atomic.** `State::call` runs your code against a fresh
+//!   journal. If your code returns `Ok`, every write lands at once. If it
+//!   returns `Err` (or runs out of gas), nothing lands and no events are
+//!   emitted. You never have to "undo" half a transfer.
 //! - **Dry runs.** `dry_run` does everything `call` does and then throws the
 //!   writes away. Use it for read-only queries and for "what would happen
 //!   if" checks (the equivalent of Ethereum's `eth_call`).
@@ -12,30 +19,57 @@
 //!   a `HashMap` (random order), and nothing here reads a clock, a random
 //!   number or the network. Every node that replays the same calls ends with
 //!   byte-identical state. This is the property a chain cannot live without.
-//! - **One `State` per spell.** Two spells never share storage. A chain keeps
-//!   a map from spell address to `State` (not built yet).
+//! - Here the spell's own address (`ctx.me()`) is `Address::ZERO`, every
+//!   balance is 0, and calling another spell fails with `NoSuchSpell`.
 //! - Gas is charged even when a call fails, so a failing call is not free.
 
-use crate::context::{Context, Finished, Map, Writes};
-use crate::error::Result;
-use crate::event::Event;
+use crate::context::Context;
+use crate::error::{Error, Result};
 use crate::gas;
-use crate::types::Address;
+use crate::types::{Address, Amount};
+use crate::world::{Asset, Backend, Call, CodeHash, HashKind, Journal, Outcome};
+use std::collections::BTreeMap;
 
-/// What a call produced.
-#[derive(Debug)]
-pub struct Outcome<T> {
-    /// The spell's return value, or why it failed.
-    pub result: Result<T>,
-    /// Empty if the call failed.
-    pub events: Vec<Event>,
-    /// Charged whether or not the call succeeded.
-    pub gas_used: u64,
-}
+/// Raw storage: encoded key to encoded value.
+pub(crate) type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct State {
     map: Map,
+}
+
+/// The world as a lone `State` sees it: its own storage and nothing else.
+struct Alone<'a> {
+    map: &'a Map,
+}
+
+impl Backend for Alone<'_> {
+    fn storage(&self, spell: Address, key: &[u8]) -> Option<Vec<u8>> {
+        (spell == Address::ZERO)
+            .then(|| self.map.get(key).cloned())
+            .flatten()
+    }
+    fn balance(&self, _who: Address, asset: Asset) -> Option<Amount> {
+        (asset == Asset::ESBAT || asset == Asset::SABBAT).then_some(0)
+    }
+    fn code_of(&self, _spell: Address) -> Option<CodeHash> {
+        None
+    }
+    fn has_code(&self, _code: &CodeHash) -> bool {
+        false
+    }
+    fn spell_address(&self, _deployer: Address, _salt: u64, _code: &CodeHash) -> Address {
+        Address::ZERO
+    }
+    fn run(&self, _code: &CodeHash, _ctx: &mut Context<'_>, _input: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::NoSuchSpell)
+    }
+    fn hash(&self, _kind: HashKind, _data: &[u8]) -> Option<[u8; 32]> {
+        None
+    }
+    fn verify(&self, _signature: &[u8], _message: &[u8]) -> Result<Option<Address>> {
+        Err(Error::Unsupported)
+    }
 }
 
 impl State {
@@ -48,17 +82,11 @@ impl State {
         gas_limit: u64,
         run: impl FnOnce(&mut Context<'_>) -> Result<T>,
     ) -> Outcome<T> {
-        let (outcome, writes) = self.execute(caller, slot, gas_limit, run);
+        let (outcome, journal) = self.execute(caller, slot, gas_limit, false, run);
         if outcome.result.is_ok() {
-            for (key, value) in writes {
-                match value {
-                    Some(value) => {
-                        self.map.insert(key, value);
-                    }
-                    None => {
-                        self.map.remove(&key);
-                    }
-                }
+            let changes = journal.finish();
+            for (key, value) in changes.storage.into_values().flatten() {
+                self.apply(key, value);
             }
         }
         outcome
@@ -73,13 +101,33 @@ impl State {
         gas_limit: u64,
         run: impl FnOnce(&mut Context<'_>) -> Result<T>,
     ) -> Outcome<T> {
-        self.execute(caller, slot, gas_limit, run).0
+        self.execute(caller, slot, gas_limit, false, run).0
     }
 
     /// Read-only query. Cannot change state, and the type system enforces it:
     /// `run` only receives a `&Context`.
     pub fn view<T>(&self, run: impl FnOnce(&Context<'_>) -> Result<T>) -> Result<T> {
-        run(&Context::new(&self.map, Address::ZERO, 0, gas::VIEW_LIMIT))
+        self.execute(Address::ZERO, 0, gas::VIEW_LIMIT, true, |ctx| run(ctx))
+            .0
+            .result
+    }
+
+    /// One stored value, by its encoded key.
+    pub fn get(&self, key: &[u8]) -> Option<&Vec<u8>> {
+        self.map.get(key)
+    }
+
+    /// Writes (`Some`) or deletes (`None`) one value. For the chain, applying
+    /// a finished transaction's journal; spells never call this.
+    pub fn apply(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        match value {
+            Some(value) => {
+                self.map.insert(key, value);
+            }
+            None => {
+                self.map.remove(&key);
+            }
+        }
     }
 
     /// Number of stored values. Handy for checking that state stays small.
@@ -91,31 +139,51 @@ impl State {
         self.map.is_empty()
     }
 
-    /// Runs the call and hands back the outcome plus the writes it wants.
-    /// The caller decides whether to apply them.
+    /// Every stored value, in key order (for saving and comparing state).
+    pub fn entries(&self) -> impl Iterator<Item = (&Vec<u8>, &Vec<u8>)> {
+        self.map.iter()
+    }
+
+    /// Runs the call against a fresh journal and hands both back.
     fn execute<T>(
         &self,
         caller: Address,
         slot: u64,
         gas_limit: u64,
+        read_only: bool,
         run: impl FnOnce(&mut Context<'_>) -> Result<T>,
-    ) -> (Outcome<T>, Writes) {
-        let mut ctx = Context::new(&self.map, caller, slot, gas_limit);
-        let result = run(&mut ctx);
-        let Finished {
-            writes,
-            events,
-            gas_used,
-        } = ctx.finish();
-
-        let events = if result.is_ok() { events } else { Vec::new() };
+    ) -> (Outcome<T>, Journal) {
+        let backend = Alone { map: &self.map };
+        let mut journal = Journal::new();
+        let start = journal.checkpoint();
+        let call = Call {
+            to: Address::ZERO,
+            caller,
+            origin: caller,
+            value: &[],
+            gas_limit,
+            slot,
+            read_only,
+        };
+        let (result, gas_used) = {
+            let mut ctx = Context::new(&backend, &mut journal, &call);
+            let result = run(&mut ctx);
+            (result, ctx.gas_used())
+        };
+        let (emitters, events) = if result.is_ok() {
+            journal.events_since(start).iter().cloned().unzip()
+        } else {
+            journal.revert(start);
+            (Vec::new(), Vec::new())
+        };
         (
             Outcome {
                 result,
                 events,
+                emitters,
                 gas_used,
             },
-            writes,
+            journal,
         )
     }
 }

@@ -31,10 +31,14 @@ pub const QUORUM_NUM: usize = 2;
 pub const QUORUM_DEN: usize = 3;
 
 // ── Blocks ──────────────────────────────────────────────────────────────
-/// Most transactions one block may carry.
-pub const MAX_TXS_PER_BLOCK: usize = 8;
-/// Most gas one transaction may ask for.
-pub const MAX_TX_GAS: u64 = 1_000_000;
+/// Most transactions one block may carry (each is a signature to check).
+pub const MAX_TXS_PER_BLOCK: usize = 64;
+/// Most gas one transaction may ask for: room for a call tree of spells.
+pub const MAX_TX_GAS: u64 = 5_000_000;
+/// Most gas all of a block's transactions may ask for together. Counted by
+/// what they ask for (their gas limits), so a block's size is known before
+/// anything runs.
+pub const BLOCK_GAS_LIMIT: u64 = 20_000_000;
 
 // ── Seats ───────────────────────────────────────────────────────────────
 /// TESTNET: Esbat each seat locks while it holds its place. Every seat locks
@@ -59,8 +63,8 @@ pub const UNBOND_DAYS: u64 = 3;
 /// (`UNBOND_MOONS`) and into the times the front end shows. Change it if you
 /// change how fast slots should come.
 pub const SLOT_SECONDS: u64 = 4;
-/// `UNBOND_DAYS` as whole moons, rounded up: 3 days at 4 s slots is 2,025
-/// moons of 32 slots. A devnet can use a shorter one (`Config::unbond_moons`,
+/// `UNBOND_DAYS` as whole moons, rounded up: 3 days at 4 s slots is 25
+/// moons of 2,664 slots (a little over 3 days). A devnet can use a shorter one (`Config::unbond_moons`,
 /// `coven gather --unbond-moons`) so a leave can be watched; `0` releases the
 /// bond with the last block the seat voted in.
 pub const UNBOND_MOONS: u64 = (UNBOND_DAYS * 86_400).div_ceil(SLOT_SECONDS * SLOTS_PER_MOON);
@@ -161,13 +165,16 @@ pub const MAINNET_HALVING_SLOTS: u64 = 2 * SLOTS_PER_YEAR;
 pub const MAINNET_SEAT_BOND: u128 = MAINNET_REWARD_PER_SEAT * SLOTS_PER_YEAR as u128;
 
 // ── The moon ───────────────────────────────────────────────────────────
-/// Slots in one moon, a full turn from new moon to new moon. Must divide by 8
-/// (the phases). The circle of validators changes only on a new moon, so this
-/// is also how long a new seat may wait to start, and how long a leaving seat
-/// keeps voting (see `seats.rs`). 32 is also how long a default vote key lasts
-/// (key height 5); that is a coincidence of the defaults, not a rule: nothing
-/// breaks if you change either one.
-pub const SLOTS_PER_MOON: u64 = 32;
+/// Slots in one phase of the moon. There are eight phases in a moon.
+pub const SLOTS_PER_PHASE: u64 = 333;
+/// Slots in one moon, a full turn from new moon to new moon: eight phases of
+/// `SLOTS_PER_PHASE`, so 2,664 (about 3 hours at 4 s slots). The circle of
+/// validators changes only on a new moon, so this is also how long a new seat
+/// may wait to start (up to one moon), and how long a leaving seat keeps
+/// voting (see `seats.rs`). A vote key (height 10 at most, 1,024 slots) is
+/// shorter than a moon, so a seat rotates keys several times inside one;
+/// nothing breaks if you change either one.
+pub const SLOTS_PER_MOON: u64 = 8 * SLOTS_PER_PHASE;
 
 // ── Rewards (utility) ───────────────────────────────────────────────────
 /// TESTNET: new ESBT created for every finalized slot, for each seat that could
@@ -187,6 +194,8 @@ pub(crate) const ADDRESS_DOMAIN: &str = "coven/address/v0";
 pub(crate) const SPELL_DOMAIN: &str = "coven/spell/v0";
 pub(crate) const CODE_DOMAIN: &str = "coven/code/v0";
 pub(crate) const BLOCK_DOMAIN: &str = "coven/block/v0";
+/// A transaction's id: a hash of its encoded bytes (see `Tx::id`).
+pub(crate) const TX_ID_DOMAIN: &str = "coven/tx-id/v0";
 /// v1: a vote now names its voter (v0 did not), see `block::vote_message`.
 pub(crate) const VOTE_DOMAIN: &[u8] = b"coven/vote/v1";
 pub(crate) const TX_DOMAIN: &[u8] = b"coven/tx/v0";

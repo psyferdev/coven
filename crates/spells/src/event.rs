@@ -25,6 +25,16 @@ const PAUSED: u8 = 3;
 const UNPAUSED: u8 = 4;
 const TRANSFER: u8 = 5;
 const APPROVAL: u8 = 6;
+const SPACE_CREATED: u8 = 7;
+const NAME_CLAIMED: u8 = 8;
+const POSTED: u8 = 9;
+const MEDIA_ADDED: u8 = 10;
+const LOG: u8 = 11;
+
+/// Most topics on one `Log` (like Ethereum's LOG0..LOG4).
+pub const MAX_TOPICS: usize = 4;
+/// Most bytes of data on one `Log`.
+pub const MAX_LOG_DATA: usize = 768;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -65,11 +75,55 @@ pub enum Event {
         spender: Address,
         amount: Amount,
     },
+
+    // ── Spaces ──────────────────────────────────────────────────────────
+    /// A new space exists. `id` is its number; its page is at `/spaces/<id>/`.
+    SpaceCreated {
+        id: u64,
+        owner: Address,
+    },
+
+    // ── Streams ─────────────────────────────────────────────────────────
+    /// An account took its name (read it with `NAME_OF`).
+    NameClaimed {
+        owner: Address,
+    },
+    /// A new post; `reply_to` is 0 when it is not a reply.
+    Posted {
+        id: u64,
+        author: Address,
+        reply_to: u64,
+    },
+
+    // ── Media ───────────────────────────────────────────────────────────
+    /// A file was paid for (read it back with `INFO`).
+    MediaAdded {
+        owner: Address,
+        size: u64,
+    },
+
+    // ── Any spell ───────────────────────────────────────────────────────
+    /// A spell's own event, like Ethereum's logs: up to `MAX_TOPICS` 32-byte
+    /// topics to search by (by convention the first names the event, for
+    /// example the hash of `"Sold(address,uint128)"`), and up to
+    /// `MAX_LOG_DATA` bytes of data. Which spell emitted it is recorded
+    /// beside it, not in it.
+    Log {
+        topics: Vec<[u8; 32]>,
+        data: Vec<u8>,
+    },
 }
 
 impl Event {
     /// The event as bytes: one tag byte, then its fields in declaration order.
     pub fn encode(&self) -> Vec<u8> {
+        if let Self::Log { topics, data } = self {
+            let mut out = Writer::new().byte(LOG).byte(topics.len() as u8);
+            for topic in topics {
+                out = out.bytes(topic);
+            }
+            return out.bytes(data).finish();
+        }
         let out = Writer::new();
         match *self {
             Self::OwnershipTransferred { previous, new } => out
@@ -108,6 +162,15 @@ impl Event {
                 .address(owner)
                 .address(spender)
                 .amount(amount),
+            Self::SpaceCreated { id, owner } => out.byte(SPACE_CREATED).number(id).address(owner),
+            Self::NameClaimed { owner } => out.byte(NAME_CLAIMED).address(owner),
+            Self::Posted {
+                id,
+                author,
+                reply_to,
+            } => out.byte(POSTED).number(id).address(author).number(reply_to),
+            Self::MediaAdded { owner, size } => out.byte(MEDIA_ADDED).address(owner).number(size),
+            Self::Log { .. } => unreachable!("encoded above"),
         }
         .finish()
     }
@@ -147,6 +210,37 @@ impl Event {
                 spender: input.address()?,
                 amount: input.amount()?,
             },
+            SPACE_CREATED => Self::SpaceCreated {
+                id: input.number()?,
+                owner: input.address()?,
+            },
+            NAME_CLAIMED => Self::NameClaimed {
+                owner: input.address()?,
+            },
+            POSTED => Self::Posted {
+                id: input.number()?,
+                author: input.address()?,
+                reply_to: input.number()?,
+            },
+            MEDIA_ADDED => Self::MediaAdded {
+                owner: input.address()?,
+                size: input.number()?,
+            },
+            LOG => {
+                let count = usize::from(input.byte()?);
+                if count > MAX_TOPICS {
+                    return Err(Error::BadInput);
+                }
+                let mut topics = Vec::with_capacity(count);
+                for _ in 0..count {
+                    topics.push(input.bytes()?.try_into().map_err(|_| Error::BadInput)?);
+                }
+                let data = input.bytes()?.to_vec();
+                if data.len() > MAX_LOG_DATA {
+                    return Err(Error::BadInput);
+                }
+                Self::Log { topics, data }
+            }
             _ => return Err(Error::BadInput),
         };
         input.end()?;

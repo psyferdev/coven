@@ -124,3 +124,135 @@ fn make_the_rust_vector() {
     );
     std::fs::write(path, text).unwrap();
 }
+
+/// The browser wallet signs spell calls with the same TypeScript
+/// (`snap/src/coven.ts`): `call-vector.txt` holds two of them. The chain must
+/// decode each, agree on who signed it and for which network, read the very
+/// call data the wallet built, and give it the same id.
+#[test]
+fn spell_calls_signed_by_the_browser_wallet_are_read_the_same_by_the_chain() {
+    let vector = vector("call-vector.txt");
+    assert_eq!(address(&vector["spell"]), coven_chain::spaces_address());
+    let expected = Wallet::new("x", &seed()).unwrap().address;
+    assert_eq!(address(&vector["address"]), expected);
+
+    for (tx, input, id, network, nonce) in [
+        (
+            "create_tx",
+            "create_input",
+            "create_id",
+            Network::Testnet,
+            4,
+        ),
+        ("set_tx", "set_input", "set_id", Network::Mainnet, 5),
+    ] {
+        let bytes = unhex(&vector[tx]);
+        let decoded = Tx::decode(&bytes).expect("decodes");
+        assert_eq!(
+            format!("0x{}", hex(&decoded.id())),
+            vector[id],
+            "{tx}: same id"
+        );
+        let Tx::Signed(signed) = decoded else {
+            panic!("{tx}: expected a signed transaction");
+        };
+        assert_eq!(
+            signed.sender(network).expect("the signature holds"),
+            expected
+        );
+        let other = if network == Network::Testnet {
+            Network::Mainnet
+        } else {
+            Network::Testnet
+        };
+        assert!(
+            signed.sender(other).is_err(),
+            "{tx}: signed for one network only"
+        );
+        assert_eq!(signed.nonce, nonce);
+        let Body::Call {
+            spell, input: data, ..
+        } = &signed.body
+        else {
+            panic!("{tx}: expected a call");
+        };
+        assert_eq!(*spell, coven_chain::spaces_address());
+        assert_eq!(hex(data), vector[input], "{tx}: same call data");
+    }
+
+    // A Deploy, signed the same way, reads back as the same Wasm and setup input.
+    let Tx::Signed(deploy) = Tx::decode(&unhex(&vector["deploy_tx"])).expect("decodes") else {
+        panic!("expected a signed deploy");
+    };
+    assert_eq!(deploy.sender(Network::Testnet).unwrap(), expected);
+    assert_eq!(
+        deploy.body,
+        Body::Deploy {
+            salt: 9,
+            gas_limit: 50_000,
+            wasm: vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+            init: vec![7, 7],
+        }
+    );
+
+    // The call data means what the wallet said: a space named "witch house".
+    let create = unhex(&vector["create_input"]);
+    let mut state = coven_spells::State::default();
+    let caller = expected;
+    state
+        .call(caller, 0, 1_000_000, |ctx| {
+            coven_spells::Spaces::dispatch(ctx, &[0])
+        })
+        .result
+        .unwrap();
+    state
+        .call(caller, 1, 1_000_000, |ctx| {
+            coven_spells::Spaces::dispatch(ctx, &create)
+        })
+        .result
+        .expect("the spell accepts it");
+    let info = state
+        .view(|ctx| coven_spells::Spaces::info(ctx, 1))
+        .unwrap();
+    assert_eq!(info.name, b"witch house");
+    assert_eq!(info.owner, caller);
+}
+
+/// A call carrying coins, and a message signed for a spell, both made by
+/// the wallet code (`encodeCallWithBody`, `signSpellMessage`): the chain
+/// reads the coins the same, and `ctx.verify` names the same signer.
+#[test]
+fn calls_with_coins_and_spell_messages_from_the_wallet_are_read_the_same() {
+    use coven_spells::Backend;
+    let vector = vector("call-vector.txt");
+    let expected = Wallet::new("x", &seed()).unwrap().address;
+
+    let Tx::Signed(signed) = Tx::decode(&unhex(&vector["callwith_tx"])).expect("decodes") else {
+        panic!("expected a signed transaction");
+    };
+    assert_eq!(signed.sender(Network::Testnet).unwrap(), expected);
+    let Body::CallWith {
+        spell,
+        gas_limit,
+        value,
+        input,
+    } = signed.body
+    else {
+        panic!("expected a call with coins: {:?}", signed.body);
+    };
+    assert_eq!(spell, coven_chain::spaces_address());
+    assert_eq!(gas_limit, 30_000);
+    assert_eq!(
+        value,
+        vec![(Coin::Esbat, 3), (Coin::Sabbat, 2_500_000)],
+        "sorted by coin"
+    );
+    assert_eq!(input, vec![1, 2]);
+
+    let registry = coven_chain::Registry::default();
+    let world = registry.world(None);
+    let message = unhex(&vector["spell_message"]);
+    let signature = unhex(&vector["spell_signature"]);
+    assert_eq!(world.verify(&signature, &message), Ok(Some(expected)));
+    assert_eq!(world.verify(&signature, b"another message"), Ok(None));
+}

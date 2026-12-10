@@ -69,7 +69,7 @@ export function update(state, ctx) {
           ? h("div", { class: "seg-next", style: `left:${at(v.next_key_slot)};width:${wide(v.next_key_slot, v.next_key_slot + key.capacity)}` })
           : null,
         h("div", { class: "now", style: `left:${at(state.slot)}` })),
-      h("button", { class: "btn small", type: "button", disabled: v.rotating, on: { click: () => ctx.act("rotate", { validator: v.name }) } },
+      h("button", { class: "btn small devnet-only", type: "button", disabled: v.rotating, on: { click: () => ctx.act("rotate", { validator: v.name }) } },
         v.rotating ? "On its way" : "Rotate now"));
   }));
 

@@ -33,6 +33,46 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ),
     ("/moon-gl.js", JS, include_bytes!("../../web/moon-gl.js")),
     ("/circle.js", JS, include_bytes!("../../web/circle.js")),
+    ("/stats.js", JS, include_bytes!("../../web/stats.js")),
+    ("/explorer.js", JS, include_bytes!("../../web/explorer.js")),
+    ("/spaces.js", JS, include_bytes!("../../web/spaces.js")),
+    ("/streams.js", JS, include_bytes!("../../web/streams.js")),
+    ("/media.js", JS, include_bytes!("../../web/media.js")),
+    (
+        "/space-templates.js",
+        JS,
+        include_bytes!("../../web/space-templates.js"),
+    ),
+    (
+        "/space-backend.js",
+        JS,
+        include_bytes!("../../web/space-backend.js"),
+    ),
+    ("/endpoint.js", JS, include_bytes!("../../web/endpoint.js")),
+    ("/wallet.js", JS, include_bytes!("../../web/wallet.js")),
+    (
+        "/wallet-panel.js",
+        JS,
+        include_bytes!("../../web/wallet-panel.js"),
+    ),
+    // Built from snap/src/coven.ts by `npm run build:web` in snap/.
+    (
+        "/vendor/coven-core.js",
+        JS,
+        include_bytes!("../../web/vendor/coven-core.js"),
+    ),
+    // Mediabunny (MPL-2.0), bundled unmodified by `npm run build:media`;
+    // media.js loads it only when someone picks a video or a sound.
+    (
+        "/vendor/mediabunny.js",
+        JS,
+        include_bytes!("../../web/vendor/mediabunny.js"),
+    ),
+    (
+        "/spaces-sdk.js",
+        JS,
+        include_bytes!("../../web/spaces-sdk.js"),
+    ),
     (
         "/validators.js",
         JS,

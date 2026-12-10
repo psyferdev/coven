@@ -31,9 +31,17 @@
 mod actions;
 pub use actions::{parse_address, parse_coins, parse_sabbat};
 mod assets;
-mod http;
+mod explorer;
+pub mod http;
+pub use http::Access;
 mod json;
+mod media;
+mod spell_api;
+pub use media::Settings as MediaSettings;
+mod spaces;
 mod state;
+mod store;
+mod streams;
 
 use crate::gather::emit;
 use crate::Result;
@@ -66,6 +74,14 @@ pub struct Options {
     /// Slots to play on its own before waiting (`None` = keep going).
     pub limit: Option<u64>,
     pub quiet: bool,
+    /// Keep the chain in this directory and pick up where it left off.
+    pub data: Option<std::path::PathBuf>,
+    /// The address to listen on: 127.0.0.1 unless told otherwise.
+    pub listen: std::net::IpAddr,
+    /// Who else may reach the node (`--public` and friends).
+    pub access: http::Access,
+    /// Where media files go (`--ipfs`, `--ipfs-keep`).
+    pub media: media::Settings,
 }
 
 /// Work for the node thread.
@@ -78,6 +94,8 @@ struct Shared {
     changed: Condvar,
     port: u16,
     connections: AtomicUsize,
+    /// The media store, used by connection threads directly (`media.rs`).
+    media: media::Store,
 }
 
 impl Shared {
@@ -89,7 +107,11 @@ impl Shared {
     ) -> Option<T> {
         let (reply, answer) = mpsc::channel();
         let job: Job = Box::new(move |node| {
-            let _ = reply.send(job(node));
+            let result = job(node);
+            // Into the journal BEFORE the answer goes out, so nothing is
+            // ever reported as queued that a crash could forget.
+            persist_or_stop(node, false);
+            let _ = reply.send(result);
         });
         self.jobs.send(job).ok()?;
         answer.recv().ok()
@@ -106,16 +128,26 @@ impl Shared {
 }
 
 pub fn serve(config: &Config, options: Options) -> Result<ExitCode> {
-    let listener = TcpListener::bind(("127.0.0.1", options.port)).map_err(|e| {
+    http::set_access(options.access.clone());
+    let options_public_url = options.access.public.then(|| {
+        options
+            .access
+            .public_url
+            .clone()
+            .unwrap_or_else(|| format!("http://{}:{}", options.listen, options.port))
+    });
+    let listener = TcpListener::bind((options.listen, options.port)).map_err(|e| {
         format!(
-            "could not listen on 127.0.0.1:{} ({e}); try `--port 0` to pick a free port",
-            options.port
+            "could not listen on {}:{} ({e}); try `--port 0` to pick a free port",
+            options.listen, options.port
         )
     })?;
     let port = listener.local_addr()?.port();
 
+    let media = media::Store::open(options.data.as_deref(), &options.media)?;
     let (jobs, queue) = mpsc::channel::<Job>();
     let shared = Arc::new(Shared {
+        media,
         jobs,
         version: Mutex::new(0),
         changed: Condvar::new(),
@@ -132,6 +164,11 @@ pub fn serve(config: &Config, options: Options) -> Result<ExitCode> {
     // The banner comes first, then the address to open (tests read this line).
     emit(&banner);
     emit(&format!("coven gather: open http://127.0.0.1:{port}\n"));
+    if let Some(public) = &options_public_url {
+        emit(&format!(
+            "coven gather: public at {public} (signs for nobody)\n"
+        ));
+    }
 
     for stream in listener.incoming().flatten() {
         if shared.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -156,37 +193,93 @@ fn run_node(
     shared: &Shared,
     started: &mpsc::Sender<std::result::Result<String, String>>,
 ) {
-    let net = match Devnet::new(config) {
-        Ok(net) => net,
-        Err(e) => {
-            let _ = started.send(Err(e.to_string()));
-            return;
+    let fail = |message: String| {
+        let _ = started.send(Err(message));
+    };
+    // A public node's own keys come from a secret kept with its journal.
+    let mut config = config.clone();
+    if options.access.public {
+        let Some(dir) = &options.data else {
+            return fail(
+                "--public needs --data: a public chain must survive a restart".to_string(),
+            );
+        };
+        match store::secret(dir, true) {
+            Ok(secret) => config.secret = secret,
+            Err(e) => return fail(e),
         }
+    }
+    let config = &config;
+    // With `--data`, the journal decides the config and is replayed first.
+    let (config, opened) = match &options.data {
+        Some(dir) => match store::Store::open(dir, config) {
+            Ok(opened) => (opened.config.clone(), Some(opened)),
+            Err(e) => return fail(e),
+        },
+        None => (config.clone(), None),
+    };
+    let net = match Devnet::new(&config) {
+        Ok(net) => net,
+        Err(e) => return fail(e.to_string()),
     };
     let mut node = Node::new(net, options.quiet, options.pace_ms, options.limit);
-    let _ = started.send(Ok(node.banner(config)));
+    let mut banner = node.banner(&config);
+    if let Some(opened) = opened {
+        let began = Instant::now();
+        let slots = match node.replay(&opened.inputs) {
+            Ok(slots) => slots,
+            Err(e) => return fail(e),
+        };
+        let path = opened.store.path().display().to_string();
+        node.store = Some(opened.store);
+        if let Some(theirs) = opened.overridden {
+            banner.push_str(&format!(
+                "coven gather: {path} was made with different settings, so those are used:\n  {theirs}\n"
+            ));
+        }
+        banner.push_str(&format!(
+            "coven gather: keeping the chain in {path} ({slots} slots replayed in {:.1} s)\n",
+            began.elapsed().as_secs_f64()
+        ));
+    }
+    let _ = started.send(Ok(banner));
     shared.publish(node.version);
 
     let mut printing = true;
     let mut next_slot = Instant::now() + Duration::from_millis(node.pace_ms);
     loop {
         let wait = next_slot.saturating_duration_since(Instant::now());
-        match queue.recv_timeout(wait) {
-            Ok(job) => job(&mut node),
+        let stepped = match queue.recv_timeout(wait) {
+            Ok(job) => {
+                job(&mut node);
+                false
+            }
             Err(RecvTimeoutError::Timeout) => {
-                if node.should_play() {
+                let play = node.should_play();
+                if play {
                     node.step();
                 }
                 next_slot = Instant::now() + Duration::from_millis(node.pace_ms);
+                play
             }
             Err(RecvTimeoutError::Disconnected) => return,
-        }
+        };
+        persist_or_stop(&mut node, stepped);
         shared.publish(node.version);
         for line in node.take_outbox() {
             if printing && !emit(&line) {
                 printing = false; // stdout is gone; keep serving quietly
             }
         }
+    }
+}
+
+/// Writes the journal, or stops the process: a node that cannot keep its
+/// journal must not keep accepting work it would forget (see `store.rs`).
+fn persist_or_stop(node: &mut Node, sync: bool) {
+    if let Err(e) = node.persist(sync) {
+        emit(&format!("coven gather: STOPPING: {e}\n"));
+        std::process::exit(1);
     }
 }
 
@@ -210,6 +303,22 @@ fn connection(mut stream: TcpStream, shared: &Shared) {
 }
 
 fn route(stream: &mut TcpStream, shared: &Shared, request: &Request) -> std::io::Result<()> {
+    http::answer_cors(request.cors.clone());
+    if request.method == "OPTIONS" && request.cors.is_some() {
+        // A browser asking first whether an allowed site may call us.
+        return http::respond_with(
+            stream,
+            204,
+            "text/plain",
+            b"",
+            &http::app_csp(),
+            &[
+                ("Access-Control-Allow-Methods", "GET, POST"),
+                ("Access-Control-Allow-Headers", "Content-Type"),
+                ("Access-Control-Max-Age", "600"),
+            ],
+        );
+    }
     if request.method != "GET" && request.method != "POST" {
         return http::respond(stream, 405, "text/plain", b"GET or POST only");
     }
@@ -222,6 +331,14 @@ fn route(stream: &mut TcpStream, shared: &Shared, request: &Request) -> std::io:
             None => stopped(stream),
         },
         ("GET", "/api/events") => events(stream, shared),
+        ("POST", "/api/media/upload") => media::upload(stream, &shared.media, request, |cid| {
+            shared.ask(move |node| media::known(node, &cid))
+        }),
+        ("GET", path) if path.starts_with("/media/") => {
+            media::serve(stream, &shared.media, request, |cid| {
+                shared.ask(move |node| media::known(node, &cid))
+            })
+        }
         (_, path) if path.starts_with("/api/") => {
             let request = request.clone();
             match shared.ask(move |node| actions::handle(node, &request)) {
@@ -231,6 +348,13 @@ fn route(stream: &mut TcpStream, shared: &Shared, request: &Request) -> std::io:
                     http::respond(stream, 400, json, body.as_bytes())
                 }
                 Some(None) => http::respond(stream, 404, "text/plain", b"no such call"),
+                None => stopped(stream),
+            }
+        }
+        ("GET", path) if path.starts_with("/spaces/") => {
+            let request = request.clone();
+            match shared.ask(move |node| spaces::serve(node, &request)) {
+                Some(served) => served.send(stream),
                 None => stopped(stream),
             }
         }

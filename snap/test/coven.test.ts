@@ -14,7 +14,19 @@ import {
   signTransfer,
   signedBytes,
 } from '../src/coven.ts';
-import { FIXTURES, SEED, makeSnapVector, readVector, requestOf, writeSnapVector } from './vectors.ts';
+import {
+  FIXTURES,
+  SEED,
+  makeCallVector,
+  makeSnapVector,
+  readVector,
+  requestOf,
+  writeCallVector,
+  writeSnapVector,
+} from './vectors.ts';
+
+/** `spaces_address()` in crates/chain/src/spells.rs; the Rust test checks this. */
+const SPACES = '0x3d5d571be41305f1f1763673e47b0362a17bc89e';
 
 const CONTEXT = new TextEncoder().encode('pqchain/tx/v0');
 
@@ -109,4 +121,25 @@ test('what a website sends is checked strictly', () => {
   }
   // The largest legal nonce is accepted.
   assert.equal(parseTransferParams({ ...good, nonce: '18446744073709551615' }).nonce, 2n ** 64n - 1n);
+});
+
+test('the committed call vector is what this code makes (UPDATE_VECTORS=1 rewrites it)', () => {
+  if (process.env.UPDATE_VECTORS === '1') {
+    writeCallVector(SPACES);
+  }
+  const committed = readFileSync(new URL('call-vector.txt', FIXTURES), 'utf8');
+  assert.equal(committed, makeCallVector(SPACES));
+});
+
+test('a Media ADD call is laid out like crates/spells/src/media.rs reads it', async () => {
+  const { mediaAddInput } = await import('../src/coven.ts');
+  const cid = new Uint8Array(36);
+  cid.set([0x01, 0x55, 0x12, 0x20]);
+  cid.fill(0xab, 4);
+  const hex = Buffer.from(mediaAddInput(cid, 3000n, 'image/webp')).toString('hex');
+  assert.equal(
+    hex,
+    '01' + '00000024' + '01551220' + 'ab'.repeat(32) + '0000000000000bb8' + '0000000a' + Buffer.from('image/webp').toString('hex'),
+  );
+  assert.throws(() => mediaAddInput(cid.slice(1), 1n, 'image/png'), /36 bytes/);
 });

@@ -1,0 +1,10 @@
+[package]
+name = "coven-sdk"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "Everything to write a Coven spell: the spell library and the #[spell] macro."
+
+[dependencies]
+coven-spells = { path = "../spells" }
+coven-spell-macros = { path = "../spell-macros" }

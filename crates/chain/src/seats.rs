@@ -20,7 +20,7 @@
 //!   is not a seat change and can happen any time.
 //! - **Unbonding takes `UNBOND_DAYS` (3).** A seat that asks to leave stops
 //!   voting at the next new moon, and its bond comes back `unbond_moons` moons
-//!   after that (`UNBOND_MOONS`, 2,025 moons at 4 s slots). The delay is the
+//!   after that (`UNBOND_MOONS`, 25 moons at 4 s slots). The delay is the
 //!   window in which evidence of misbehaviour can still take part of the bond:
 //!   slashing is decided (see `settings.rs`) but not built. With `0` the bond
 //!   comes back with the last block the seat voted in, which is what the tests

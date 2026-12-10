@@ -25,6 +25,7 @@ mod home;
 mod log;
 mod node;
 mod seal;
+mod spell;
 mod validator;
 mod wallet;
 
@@ -52,6 +53,9 @@ coven: short names for the long commands
                                a wallet whose key stays on your machine
                                (talks to a running `coven gather --serve`;
                                more: coven wallet --help)
+  coven spell new|build|abi|deploy|info|read|call|logs
+                               write, deploy and use spells (smart contracts);
+                               more: coven spell --help
 
 Keys live in $COVEN_HOME (default ~/.coven).
 ";
@@ -70,6 +74,7 @@ fn main() -> ExitCode {
         "burn" => burn::run(rest),
         "gather" => gather::run(rest),
         "wallet" => wallet::run(rest),
+        "spell" => spell::run(rest),
         "validator" => validator::run(rest),
         "genesis" => genesis::run(rest),
         "help" | "--help" | "-h" => {

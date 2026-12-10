@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coven: a chain kept by a circle, timed by the moon</title>
+<meta name="description" content="Coven is a post-quantum blockchain: permanent names, Streams, and small websites called Spaces, kept by a circle of validators and timed by the moon.">
+<link rel="icon" href="app/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/im-fell-english.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="site.css">
+</head>
+<body class="landing">
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar">
+  <a class="mark" href="./"><span class="mark-moon" aria-hidden="true"></span>Coven</a>
+  <nav class="bar-links" aria-label="Site"><a href="grimoire/">Grimoire</a><a href="app/">Open the app</a></nav>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="hero-text">
+      <h1>A chain kept by a circle, and timed by the moon.</h1>
+      <p class="hero-lede">Coven is a small blockchain built to outlast the quantum age. Take a name that is yours for good, post to Streams, and build little websites that live on the chain.</p>
+      <p class="hero-actions">
+        <a class="button primary" href="app/#/accounts">Make an account</a>
+        <a class="button" href="grimoire/">Read the Grimoire</a>
+      </p>
+      <p class="hero-note">The testnet runs on play money. Coven has not been audited yet.</p>
+    </div>
+    <figure class="hero-moon" aria-describedby="moon-caption">
+      <svg id="moon" viewBox="0 0 200 200" role="img" aria-label="The moon">
+        <defs>
+          <radialGradient id="lit" cx="40%" cy="38%" r="70%">
+            <stop offset="0" stop-color="#f3f1ff"/>
+            <stop offset=".6" stop-color="#cdd6ff"/>
+            <stop offset="1" stop-color="#8d93c4"/>
+          </radialGradient>
+          <radialGradient id="shade" cx="62%" cy="40%" r="75%">
+            <stop offset="0" stop-color="#2e2648"/>
+            <stop offset="1" stop-color="#1a1429"/>
+          </radialGradient>
+        </defs>
+        <circle cx="100" cy="100" r="90" fill="url(#shade)"/>
+        <path id="moon-lit" fill="url(#lit)" d=""/>
+        <circle cx="100" cy="100" r="90" fill="none" stroke="#6b5f9e" stroke-opacity=".55" stroke-width="1.5"/>
+      </svg>
+      <figcaption id="moon-caption">The moon as the chain sees it.</figcaption>
+    </figure>
+  </section>
+
+  <section class="chapter">
+    <h2>Signed to outlast the quantum age</h2>
+    <div class="chapter-body">
+      <p>Most chains sign with keys a large quantum computer could forge. Every Coven account signs with <b>ML-DSA</b>, the post-quantum signature standard NIST published in 2024, and every validator votes with <b>one-time keys</b> that burn as they are used, so a key stolen today cannot sign for the past.</p>
+      <dl class="facts">
+        <div><dt>Account keys</dt><dd>ML-DSA-44 (FIPS 204)</dd></div>
+        <div><dt>Vote keys</dt><dd>hash-based, one signature per slot</dd></div>
+        <div><dt>Final</dt><dd>in one block, with two thirds of the circle</dd></div>
+        <div><dt>A block</dt><dd>every 4 seconds</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="chapter">
+    <h2>Live on it</h2>
+    <div class="chapter-body two">
+      <div>
+        <h3>Streams</h3>
+        <p>Take an <code>@name</code> that is yours for good: shorter names cost more, so nobody can sweep them all up. Keep a profile, post, reply and like. Everything is kept on the chain.</p>
+        <p><a href="app/#/streams">Read Streams</a></p>
+      </div>
+      <div>
+        <h3>Spaces</h3>
+        <p>Small websites stored on the chain: an HTML, a JavaScript and a CSS file. They read the chain live, take payments their visitors approve, and run their own programs. Enough for a tip jar, a market or a game.</p>
+        <p><a href="grimoire/devs/02-build-a-space.html">Build a space</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter">
+    <h2>A circle, paid for its work</h2>
+    <div class="chapter-body">
+      <p>Validators sit in a circle: one account, one seat, one vote, however many machines it runs. Each slot one of them proposes a block and the rest vote. The reward is shared by what each actually did: votes cast, blocks proposed, transactions carried. Seats change only at a new moon, so the circle never shifts by surprise.</p>
+      <ol class="phases" aria-label="A moon: eight phases of 333 slots">
+        <li><span class="ph" data-p="0"></span>New</li>
+        <li><span class="ph" data-p="1"></span>Waxing crescent</li>
+        <li><span class="ph" data-p="2"></span>First quarter</li>
+        <li><span class="ph" data-p="3"></span>Waxing gibbous</li>
+        <li><span class="ph" data-p="4"></span>Full</li>
+        <li><span class="ph" data-p="5"></span>Waning gibbous</li>
+        <li><span class="ph" data-p="6"></span>Last quarter</li>
+        <li><span class="ph" data-p="7"></span>Waning crescent</li>
+      </ol>
+      <p class="phases-note">A moon is 2,664 slots, about three hours: eight phases of 333 slots.</p>
+    </div>
+  </section>
+
+  <section class="chapter last">
+    <h2>Two coins</h2>
+    <div class="chapter-body two">
+      <div><h3>Sabbat <span class="sym">SBBT</span></h3><p>The main coin. It pays every fee. On the mainnet there will be exactly 100,000,000, all made at genesis.</p></div>
+      <div><h3>Esbat <span class="sym">ESBT</span></h3><p>The validators' coin: locked as a seat's bond, and earned for the work done each slot.</p></div>
+    </div>
+    <p class="closing"><a class="button primary" href="app/">Open the app</a> <a class="button" href="grimoire/users/01-welcome.html">Start with the basics</a></p>
+  </section>
+</main>
+
+<footer class="foot">
+  <p>Coven is a prototype. Use play money only.</p>
+  <p><a href="grimoire/">The Grimoire</a> · <a href="grimoire/devs/01-run-a-node.html">Run a node</a> · <a href="grimoire/devs/05-http-api.html">API</a></p>
+</footer>
+<script src="config.js"></script>
+<script type="module" src="landing.js"></script>
+</body>
+</html>

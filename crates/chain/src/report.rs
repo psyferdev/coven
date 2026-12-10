@@ -22,6 +22,10 @@ pub struct SlotReport {
     pub result: SlotResult,
 }
 
+/// `Finalized` is much bigger than `Skipped`, and every slot report holds exactly
+/// one of these, so boxing it would only add a pointer to chase and change every
+/// pattern that reads a block.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum SlotResult {
     Finalized(Finalized),
@@ -35,6 +39,8 @@ pub enum SlotResult {
 #[derive(Debug, Clone)]
 pub struct Finalized {
     pub block: Hash,
+    /// The id of the block before this one (all zeros for the first).
+    pub parent: Hash,
     pub proposer: Address,
     /// Validators whose vote counted.
     pub voters: Vec<Address>,
@@ -73,6 +79,8 @@ pub struct Reward {
 
 #[derive(Debug, Clone)]
 pub struct TxReport {
+    /// The transaction's id (`Tx::id`), set by the chain when it runs it.
+    pub id: Hash,
     pub sender: Option<Address>,
     pub kind: TxKind,
     pub outcome: TxOutcome,
@@ -88,8 +96,10 @@ pub enum TxKind {
         to: Address,
         amount: u128,
     },
+    /// A call; `value` is the coins it carried (empty for most calls).
     Call {
         spell: Address,
+        value: Vec<(Coin, u128)>,
     },
     Announce,
     /// A request to give up a seat.
@@ -103,13 +113,20 @@ pub enum TxKind {
 #[derive(Debug, Clone)]
 pub enum TxOutcome {
     /// A call ran and succeeded.
-    Ok { gas_used: u64, events: Vec<Event> },
+    /// `emitters[i]` is the spell that emitted `events[i]`: calls between
+    /// spells mean one call can produce events from several.
+    Ok {
+        gas_used: u64,
+        events: Vec<Event>,
+        emitters: Vec<Address>,
+    },
     /// A spell was deployed (its setup call ran and succeeded) and now lives
     /// at `spell`.
     Deployed {
         spell: Address,
         gas_used: u64,
         events: Vec<Event>,
+        emitters: Vec<Address>,
     },
     /// A transfer went through.
     Moved,

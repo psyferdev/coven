@@ -112,7 +112,13 @@ mod event;
 pub mod gas;
 mod key;
 mod managed_token;
+#[cfg(not(guest))] // built into the node; never compiled to Wasm
+mod media;
 mod pausable;
+#[cfg(not(guest))] // built into the node; never compiled to Wasm
+mod spaces;
+#[cfg(not(guest))] // built into the node; never compiled to Wasm
+mod streams;
 mod token;
 mod types;
 
@@ -123,18 +129,41 @@ mod types;
 mod context;
 #[cfg(not(guest))]
 mod state;
+#[cfg(not(guest))]
+mod world;
 
 pub use abi::{Reader, Writer};
 pub use access::{AccessControl, Ownable, DEFAULT_ADMIN};
-#[cfg(guest)]
-pub use context::run;
 pub use context::Context;
+#[cfg(guest)]
+pub use context::{run, Asset, CodeHash, HashKind};
 pub use error::{Error, Result};
-pub use event::Event;
+pub use event::{Event, MAX_LOG_DATA, MAX_TOPICS};
 pub use key::key;
 pub use managed_token::{method, ManagedToken, DECIMALS, MINTER, NAME, PAUSER, SYMBOL};
+#[cfg(not(guest))]
+pub use media::{
+    check_cid as check_media_cid, file_gas as media_file_gas, method as media_method, Media,
+    MediaInfo, CID_LEN as MEDIA_CID_LEN, CID_PREFIX as MEDIA_CID_PREFIX,
+    GAS_PER_KIB as MEDIA_GAS_PER_KIB, IPFS_BLOCK, MAX_FILE_BYTES as MAX_MEDIA_FILE_BYTES,
+};
 pub use pausable::Pausable;
 #[cfg(not(guest))]
-pub use state::{Outcome, State};
+pub use spaces::{
+    file as space_file, method as space_method, SpaceInfo, Spaces, CHUNK as SPACE_CHUNK,
+    MAX_KEY_LEN as MAX_SPACE_KEY_LEN, MAX_NAME_LEN as MAX_SPACE_NAME_LEN, MAX_SPACE_BYTES,
+};
+#[cfg(not(guest))]
+pub use state::State;
+#[cfg(not(guest))]
+pub use streams::{
+    method as stream_method, Post, Profile, Streams, MAX_BIO, MAX_DISPLAY, MAX_LINK, MAX_MEDIA,
+    MAX_NAME_LEN as MAX_ACCOUNT_NAME_LEN, MAX_POST, MIN_NAME_LEN as MIN_ACCOUNT_NAME_LEN,
+};
 pub use token::Token;
 pub use types::{Address, Amount, Role, ADDRESS_LEN, MAX_ROLE_LEN, MAX_VALUE_LEN};
+#[cfg(not(guest))]
+pub use world::{
+    create, execute, Asset, Backend, Call, Changes, Checkpoint, CodeHash, Create, HashKind,
+    Journal, Outcome, Value, MAX_CALL_DEPTH, MAX_VALUE_ITEMS, REENTRY_LABEL,
+};

@@ -93,6 +93,8 @@ pub enum Error {
     WrongSlot { expected: u64, got: u64 },
     #[error("block does not build on the chain's head")]
     WrongParent,
+    #[error("the block is too big: {0}")]
+    BlockTooBig(&'static str),
     #[error("slot {slot} belongs to {expected}, not {got}")]
     WrongProposer {
         slot: u64,
