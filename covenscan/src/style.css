@@ -1,9 +1,11 @@
 /* Covenscan. Coven's night palette and type; dense, quiet tables, with the
    slot ribbon on the home page as the one loud thing. */
 
-@font-face { font-family: "IM Fell English"; src: url("fonts/im-fell-english.woff2") format("woff2"); font-display: swap; }
-@font-face { font-family: "IM Fell English"; src: url("fonts/im-fell-english-italic.woff2") format("woff2"); font-style: italic; font-display: swap; }
-@font-face { font-family: "Hanken Grotesk"; src: url("fonts/hanken-grotesk.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+/* Self-hosted fonts first; the same open-licensed files from Fontsource on
+   jsDelivr when a deploy doesn't carry them. */
+@font-face { font-family: "IM Fell English"; src: url("/fonts/im-fell-english.woff2") format("woff2"), url("https://cdn.jsdelivr.net/npm/@fontsource/im-fell-english@5.3.1/files/im-fell-english-latin-400-normal.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "IM Fell English"; src: url("/fonts/im-fell-english-italic.woff2") format("woff2"), url("https://cdn.jsdelivr.net/npm/@fontsource/im-fell-english@5.3.1/files/im-fell-english-latin-400-italic.woff2") format("woff2"); font-style: italic; font-display: swap; }
+@font-face { font-family: "Hanken Grotesk"; src: url("/fonts/hanken-grotesk.woff2") format("woff2"), url("https://cdn.jsdelivr.net/npm/@fontsource-variable/hanken-grotesk@5.3.1/files/hanken-grotesk-latin-wght-normal.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
 
 :root {
   --night: #15101f;
