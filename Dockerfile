@@ -24,6 +24,5 @@ RUN apt-get update \
 COPY --from=build /src/target/release/coven /usr/local/bin/coven
 COPY deploy/start.sh /usr/local/bin/coven-start
 RUN chmod +x /usr/local/bin/coven-start && mkdir -p /data
-VOLUME /data
 EXPOSE 7878
 CMD ["coven-start"]
