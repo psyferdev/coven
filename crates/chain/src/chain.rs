@@ -484,13 +484,20 @@ impl Chain {
                 to: *to,
                 amount: *amount,
             },
-            Body::Call { spell, .. } => TxKind::Call {
+            Body::Call { spell, input, .. } => TxKind::Call {
                 spell: *spell,
                 value: Vec::new(),
+                input: input.clone(),
             },
-            Body::CallWith { spell, value, .. } => TxKind::Call {
+            Body::CallWith {
+                spell,
+                value,
+                input,
+                ..
+            } => TxKind::Call {
                 spell: *spell,
                 value: value.clone(),
+                input: input.clone(),
             },
             Body::Leave => TxKind::Leave,
             Body::Deploy { wasm, .. } => TxKind::Deploy { bytes: wasm.len() },

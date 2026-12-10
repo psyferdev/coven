@@ -874,6 +874,15 @@ fn streams_take_names_keep_profiles_and_carry_posts() {
     }
     assert!(feed.contains("\"display\":\"Alice ☾\""), "{feed}");
 
+    // The explorer shows what each call sent, so it can be decoded with the
+    // spell's ABI: `post` is method 3, and its text is in the input.
+    let (_, txs) = get(&node, "/api/explorer/txs?address=alice&limit=10");
+    let text_hex: String = "blessed be".bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(
+        txs.contains("\"input\":\"0x03") && txs.contains(&text_hex),
+        "{txs}"
+    );
+
     send(
         "bob",
         &[

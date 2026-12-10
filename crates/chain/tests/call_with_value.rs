@@ -87,7 +87,8 @@ fn a_call_carries_coins_to_a_spell() {
         tx.kind,
         TxKind::Call {
             spell,
-            value: vec![(Coin::Esbat, 7), (Coin::Sabbat, 5_000)]
+            value: vec![(Coin::Esbat, 7), (Coin::Sabbat, 5_000)],
+            input: vec![2],
         }
     );
     let TxOutcome::Ok { gas_used, .. } = tx.outcome else {

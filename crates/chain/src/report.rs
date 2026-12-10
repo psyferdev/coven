@@ -96,10 +96,13 @@ pub enum TxKind {
         to: Address,
         amount: u128,
     },
-    /// A call; `value` is the coins it carried (empty for most calls).
+    /// A call; `value` is the coins it carried (empty for most calls) and
+    /// `input` the bytes it sent (the method id, then its arguments), so an
+    /// explorer can show what was called.
     Call {
         spell: Address,
         value: Vec<(Coin, u128)>,
+        input: Vec<u8>,
     },
     Announce,
     /// A request to give up a seat.

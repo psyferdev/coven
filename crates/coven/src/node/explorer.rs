@@ -245,8 +245,8 @@ pub fn now_ms() -> u64 {
 }
 
 // ── Small helpers ───────────────────────────────────────────────────────
-fn hex(hash: &Hash) -> String {
-    let mut out = String::with_capacity(66);
+fn hex(hash: &[u8]) -> String {
+    let mut out = String::with_capacity(2 + hash.len() * 2);
     out.push_str("0x");
     for byte in hash {
         out.push_str(&format!("{byte:02x}"));
@@ -427,7 +427,11 @@ impl Node {
                 .str("coin", coin.symbol())
                 .raw("to", &self.party(*to))
                 .big("amount", *amount),
-            TxKind::Call { spell, value } => {
+            TxKind::Call {
+                spell,
+                value,
+                input,
+            } => {
                 let coins: Vec<String> = value
                     .iter()
                     .map(|(coin, amount)| {
@@ -439,6 +443,7 @@ impl Node {
                     .collect();
                 out.raw("to", &self.party(*spell))
                     .raw("value", &array(coins))
+                    .str("input", &hex(input))
             }
             TxKind::Deploy { bytes } => out.num("bytes", *bytes as u64),
             TxKind::Announce | TxKind::Leave => out,
@@ -472,6 +477,42 @@ impl Node {
             TxOutcome::Moved => out,
         }
         .finish()
+    }
+
+    /// A transaction's `Log` events, in order, each with the spell that
+    /// emitted it, for a page to decode with that spell's ABI.
+    fn logs_json(&self, outcome: &TxOutcome) -> String {
+        let (events, emitters) = match outcome {
+            TxOutcome::Ok {
+                events, emitters, ..
+            }
+            | TxOutcome::Deployed {
+                events, emitters, ..
+            } => (events, emitters),
+            _ => return "[]".to_string(),
+        };
+        array(
+            events
+                .iter()
+                .zip(emitters)
+                .enumerate()
+                .filter_map(|(index, (event, emitter))| {
+                    let coven_spells::Event::Log { topics, data } = event else {
+                        return None;
+                    };
+                    Some(
+                        Obj::new()
+                            .num("index", index as u64)
+                            .raw("spell", &self.party(*emitter))
+                            .raw(
+                                "topics",
+                                &array(topics.iter().map(|t| format!("\"{}\"", hex(t)))),
+                            )
+                            .str("data", &hex(data))
+                            .finish(),
+                    )
+                }),
+        )
     }
 
     /// The spells that emitted events in a transaction, each once, in order.
@@ -720,7 +761,10 @@ impl Node {
             .explorer
             .block_at(rec.slot)
             .map(|b| self.block_json(b, false));
-        let mut out = Obj::new().flag("ok", true).raw("tx", &self.tx_json(rec));
+        let mut out = Obj::new()
+            .flag("ok", true)
+            .raw("tx", &self.tx_json(rec))
+            .raw("logs", &self.logs_json(&rec.report.outcome));
         if let Some(block) = block {
             out = out.raw("block", &block);
         }
